@@ -203,11 +203,15 @@ let branch_exists = fun path branch ->
   | Error _ -> true
   | Ok out -> not (String.is_empty (String.trim out))
 
-(** Creates [<worktree_root>/<thread-id>] on branch [oasis/<thread-id>] from
-    the repository's current HEAD. The caller stores the returned commit as
-    [base_ref]; a moving branch name is never used as the diff baseline. *)
-let create_worktree = fun ~worktree_root ~source_repo ~thread_id ->
-  if not (Oasis_workspace.valid_id thread_id) then Error ("invalid thread id: " ^ thread_id)
+(** Creates [<worktree_root>/<thread-id>[-<label>]] on branch
+    [oasis/<thread-id>[-<label>]] from [base_ref] (or the repository's
+    current HEAD when it is omitted). Race seats pass a label and one shared
+    base commit so every seat's diff starts from the same place. The caller
+    stores the returned commit as [base_ref]; a moving branch name is never
+    used as the diff baseline. *)
+let create_worktree = fun ~worktree_root ?(label = "") ?base_ref ~source_repo ~thread_id () ->
+  let suffix = if String.is_empty label then thread_id else thread_id ^ "-" ^ label in
+  if not (Oasis_workspace.valid_id suffix) then Error ("invalid worktree id: " ^ suffix)
   else
     match abs_dir source_repo with
     | Error e -> Error ("source repository: " ^ e)
@@ -216,20 +220,25 @@ let create_worktree = fun ~worktree_root ~source_repo ~thread_id ->
         else if has_unmerged source_repo then Error "source repository has unmerged files"
         else if has_submodule_conflict source_repo then Error "source repository has an unresolved submodule conflict"
         else
-          match head_commit source_repo with
+          let base =
+            match base_ref with
+            | Some b when not (String.is_empty (String.trim b)) -> Ok (String.trim b)
+            | _ -> head_commit source_repo
+          in
+          match base with
           | Error e -> Error ("cannot read HEAD: " ^ e)
           | Ok base_ref -> (
               match git ~cwd:source_repo [ "cat-file"; "-e"; base_ref ^ "^{commit}" ] with
               | Error e -> Error ("baseline commit is not available (shallow clone?): " ^ e)
               | Ok _ ->
-                  let branch = "oasis/" ^ thread_id in
+                  let branch = "oasis/" ^ suffix in
                   if branch_exists source_repo branch then
                     Error ("branch already exists: " ^ branch)
                   else
                     match abs_path worktree_root with
                     | Error e -> Error ("worktree root: " ^ e)
                     | Ok root ->
-                        let worktree_path = root ^ "/" ^ thread_id in
+                        let worktree_path = root ^ "/" ^ suffix in
                         (match Path.from_string root with
                          | Error _ -> Error ("bad worktree root: " ^ root)
                          | Ok root_path -> (

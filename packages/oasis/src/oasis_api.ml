@@ -372,6 +372,74 @@ let handle_workspace_diff = fun (state : state) (ctx : Trail.ctx) ->
                 ("truncated", Json.bool d.Oasis_git.truncated);
               ]))
 
+(** GET /api/thread/race?thread=&race=: the race comparisons recorded on a
+    conversation. Without [race] every race is returned, oldest first. *)
+let handle_thread_race = fun (state : state) (ctx : Trail.ctx) ->
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th ->
+      let races =
+        match query_param ctx "race" with
+        | Some race_id -> (
+            match Oasis_thread.find_race th ~race_id with
+            | Some r -> [ r ]
+            | None -> [])
+        | None -> th.Oasis_thread.races
+      in
+      Trail.json ctx
+        (Json.obj
+          [
+            ("thread", Json.string th.Oasis_thread.id);
+            ("source_repo", Json.string th.Oasis_thread.source_repo);
+            ("races", Json.array (List.map races ~fn:Oasis_thread.race_json));
+          ])
+
+(** GET /api/thread/race/diff?thread=&race=&seat=: the unified diff of one
+    race seat, generated from its own worktree and the shared base commit. *)
+let handle_thread_race_diff = fun (state : state) (ctx : Trail.ctx) ->
+  match (query_param ctx "thread", query_param ctx "race", query_param ctx "seat") with
+  | (Some thread_id, Some race_id, Some seat_name) -> (
+      match Oasis_thread.get state.threads thread_id with
+      | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+      | Some th -> (
+          match Oasis_thread.find_race th ~race_id with
+          | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个 race") ])
+          | Some r -> (
+              match
+                List.find r.Oasis_thread.seats ~fn:(fun s ->
+                  String.equal s.Oasis_thread.seat_name seat_name)
+              with
+              | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个席位") ])
+              | Some s when String.is_empty s.Oasis_thread.worktree_path ->
+                  Trail.json ~status:Net.Http.Status.BadRequest ctx
+                    (Json.obj [ ("error", Json.string "这个席位没有 worktree") ])
+              | Some s -> (
+                  match
+                    Oasis_git.diff ~worktree_path:s.Oasis_thread.worktree_path
+                      ~base_ref:s.Oasis_thread.base_ref
+                  with
+                  | Error e -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string e) ])
+                  | Ok d ->
+                      Trail.json ctx
+                        (Json.obj
+                          [
+                            ("thread", Json.string thread_id);
+                            ("race", Json.string race_id);
+                            ("seat", Json.string s.Oasis_thread.seat_name);
+                            ("worktree", Json.string s.Oasis_thread.worktree_path);
+                            ("branch", Json.string s.Oasis_thread.branch);
+                            ("base_ref", Json.string s.Oasis_thread.base_ref);
+                            ("status", Json.string s.Oasis_thread.status);
+                            ("error", Json.string s.Oasis_thread.error);
+                            ("diff", Json.string d.Oasis_git.diff);
+                            ("status_text", Json.string d.Oasis_git.status);
+                            ("untracked", Json.array (List.map d.Oasis_git.untracked ~fn:Json.string));
+                            ("truncated", Json.bool d.Oasis_git.truncated);
+                          ])))))
+  | _ ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string "缺少 thread、race 或 seat") ])
+
 (** GET /api/thread/review?thread=: line comments stored on the thread. *)
 let handle_list_reviews = fun (state : state) (ctx : Trail.ctx) ->
   match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
@@ -862,6 +930,9 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
     let worktree_removed = ref false in
     let branch_kept = ref "" in
     let worktree_error = ref "" in
+    let race_removed = ref [] in
+    let race_branches_kept = ref [] in
+    let race_errors = ref [] in
     if files then (
       match thread with
       | Some th when not (String.is_empty th.Oasis_thread.worktree_path) -> (
@@ -877,6 +948,26 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
               branch_kept := r.Oasis_git.branch_kept
           | Error e -> worktree_error := e)
       | _ -> ());
+    if files then (
+      match thread with
+      | Some th ->
+          List.for_each th.Oasis_thread.races ~fn:(fun r ->
+            List.for_each r.Oasis_thread.seats ~fn:(fun s ->
+              if not (String.is_empty s.Oasis_thread.worktree_path) then
+                match
+                  Oasis_git.remove_worktree
+                    ~source_repo:r.Oasis_thread.source_repo
+                    ~worktree_path:s.Oasis_thread.worktree_path
+                    ~branch:s.Oasis_thread.branch
+                    ~base_ref:s.Oasis_thread.base_ref
+                with
+                | Ok x ->
+                    if x.Oasis_git.removed then
+                      race_removed := s.Oasis_thread.worktree_path :: !race_removed;
+                    if not (String.is_empty x.Oasis_git.branch_kept) then
+                      race_branches_kept := x.Oasis_git.branch_kept :: !race_branches_kept
+                | Error e -> race_errors := e :: !race_errors))
+      | None -> ());
     Oasis_feed.remove_where state.feed ~fn:(fun t -> List.any ids ~fn:(String.equal t.Oasis_feed.id));
     if Option.is_some thread then (
       ignore (Oasis_thread.remove state.threads ~id:thread_id);
@@ -902,14 +993,29 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
           ("workspaces_removed", Json.array (List.map removed ~fn:Json.string));
           ("workspaces_kept", Json.array (List.map (if files then [] else workspaces) ~fn:Json.string));
           ("worktree_removed", Json.bool !worktree_removed);
+          ("race_worktrees_removed", Json.array (List.map (List.rev !race_removed) ~fn:Json.string));
           (
             "worktrees_kept",
             Json.array
+              ((match thread with
+                | Some th when (not files) && not (String.is_empty th.Oasis_thread.worktree_path) ->
+                    [ Json.string th.Oasis_thread.worktree_path ]
+                | _ -> [])
+              @
               (match thread with
-               | Some th when (not files) && not (String.is_empty th.Oasis_thread.worktree_path) ->
-                   [ Json.string th.Oasis_thread.worktree_path ]
-               | _ -> []));
-          ("branches_kept", Json.array (if String.is_empty !branch_kept then [] else [ Json.string !branch_kept ]));
+               | Some th when not files ->
+                   List.concat
+                     (List.map th.Oasis_thread.races ~fn:(fun r ->
+                          List.filter_map r.Oasis_thread.seats ~fn:(fun s ->
+                            if String.is_empty s.Oasis_thread.worktree_path then None
+                            else Some (Json.string s.Oasis_thread.worktree_path))))
+               | _ -> [])));
+          (
+            "branches_kept",
+            Json.array
+              ((if String.is_empty !branch_kept then [] else [ Json.string !branch_kept ])
+              @ List.map (List.rev !race_branches_kept) ~fn:Json.string));
+          ("race_worktree_errors", Json.array (List.map (List.rev !race_errors) ~fn:Json.string));
           ("worktree_error", if String.is_empty !worktree_error then Json.null else Json.string !worktree_error);
         ]))
 

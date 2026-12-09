@@ -190,19 +190,25 @@ let call_account = fun (state : state) (config : Oasis_config.t) ~(name : string
     )
 
 (** One headless agent run. With [shared], every member works in the
-    directory the user named. Otherwise an agent with no workdir of its own
-    gets a private directory under the conversation, so parallel members do
-    not share a tree and nothing is written into the gateway's directory. *)
-let call_agent = fun (state : state) (config : Oasis_config.t) ~workspace ?shared ~body (agent : Oasis_agent.agent) ->
+    directory the user named. [dir] is an explicit, Oasis-created directory
+    (a race worktree) and bypasses the per-agent allow-list, like the normal
+    worktree path does. Otherwise an agent with no workdir of its own gets a
+    private directory under the conversation, so parallel members do not
+    share a tree and nothing is written into the gateway's directory. *)
+let call_agent = fun (state : state) (config : Oasis_config.t) ~workspace ?shared ?dir ~body
+    (agent : Oasis_agent.agent) ->
   let placed =
-    match shared with
-    | Some dir -> Oasis_agent.use_workdir agent dir
-    | None when not (String.is_empty agent.Oasis_agent.workdir) -> Ok agent
-    | None ->
-        let id = workspace ^ "-" ^ agent.Oasis_agent.name in
-        match Oasis_workspace.prepare config ~id with
-        | Ok dir -> Ok { agent with Oasis_agent.workdir = dir }
-        | Error e -> Error e
+    match dir with
+    | Some d when not (String.is_empty d) -> Ok { agent with Oasis_agent.workdir = d }
+    | _ -> (
+        match shared with
+        | Some d -> Oasis_agent.use_workdir agent d
+        | None when not (String.is_empty agent.Oasis_agent.workdir) -> Ok agent
+        | None ->
+            let id = workspace ^ "-" ^ agent.Oasis_agent.name in
+            match Oasis_workspace.prepare config ~id with
+            | Ok dir -> Ok { agent with Oasis_agent.workdir = dir }
+            | Error e -> Error e)
   in
   match placed with
   | Error e -> Error e
@@ -235,12 +241,12 @@ let call_agent = fun (state : state) (config : Oasis_config.t) ~workspace ?share
             Ok (text, latency_ms)
           )
 
-let call_seat = fun (state : state) (config : Oasis_config.t) ~workspace ?shared ~body seat ->
+let call_seat = fun (state : state) (config : Oasis_config.t) ~workspace ?shared ?dir ~body seat ->
   match seat with
   | Seat_account account ->
       let messages = Json.get_field "messages" body |> Option.unwrap_or ~default:(Json.array []) in
       call_account state config ~name:account.Oasis_config.name ~messages
-  | Seat_agent agent -> call_agent state config ~workspace ?shared ~body agent
+  | Seat_agent agent -> call_agent state config ~workspace ?shared ?dir ~body agent
 
 let synthesis_prompt = fun ~(question : string) (answers : (string * string) list) ->
   "下面是 " ^ Int.to_string (List.length answers) ^ " 位 AI 对同一个问题的回答。请你作为主持人写一份汇总：先给出综合结论，"
@@ -269,9 +275,36 @@ let completion_json = fun ~request_id ~(content : string) (extra : (string * Jso
      ]
     @ extra)
 
+let safe_label = fun name ->
+  let n = String.length name in
+  let rec go i acc =
+    if i >= n then acc
+    else
+      let c = String.get_unchecked name ~at:i in
+      let ok =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || Char.equal c '-' || Char.equal c '_'
+      in
+      let c = if ok then c else '-' in
+      go (i + 1) (acc ^ String.make ~len:1 ~char:c)
+  in
+  let s = go 0 "" in
+  if String.is_empty s then "seat" else s
+
+(** Human-readable footer for a race answer. The worktrees stay around so
+    the dashboard can render each seat's diff; nothing is merged. *)
+let race_note = fun (seats : Oasis_thread.race_seat list) ->
+  let lines =
+    List.map seats ~fn:(fun s ->
+      "- " ^ s.Oasis_thread.seat_name ^ "：`" ^ s.Oasis_thread.branch ^ "`"
+      ^ (if String.equal s.Oasis_thread.status "ok" then "" else "（" ^ s.Oasis_thread.error ^ "）"))
+  in
+  "\n\n---\n\n**Race**：每个席位在独立 worktree 上运行，没有自动合并。分支：\n"
+  ^ String.concat "\n" lines
+
 let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : string list) ~(category : string)
     ~(goal : Oasis_router.goal) ~(request_id : string) ~(workspace : string) ~(workdir : string option)
-    ~(seat_timeout_s : int) ->
+    ~(seat_timeout_s : int) ~(race : bool) ~(source_repo : string option) ->
   let config = Sync.Atomic.get state.config in
   let reject msg =
     emit_task_done ~error:msg state ~request_id ~chosen:None ~attempts:0 ~ok:false;
@@ -292,21 +325,78 @@ let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : s
   else if not (List.is_empty unusable) then reject ("这些成员不存在或已停用：" ^ String.concat "、" unusable)
   else if List.length seats < min_members then reject "委员会需要 2–3 个不同的成员"
   else
+    let race_id = if race then Some (Oasis_thread.new_race_id ()) else None in
     let shared =
-      match workdir with
-      | None -> Ok None
-      | Some raw -> (
-          match List.find config.Oasis_config.agents ~fn:(fun a -> a.Oasis_agent.enabled) with
-          | None -> Ok None
-          | Some probe -> (
-              match Oasis_agent.use_workdir probe raw with
-              | Error e -> Error e
-              | Ok a when String.is_empty a.Oasis_agent.workdir -> Ok None
-              | Ok a -> Ok (Some a.Oasis_agent.workdir)))
+      if race then Ok None
+      else
+        match workdir with
+        | None -> Ok None
+        | Some raw -> (
+            match List.find config.Oasis_config.agents ~fn:(fun a -> a.Oasis_agent.enabled) with
+            | None -> Ok None
+            | Some probe -> (
+                match Oasis_agent.use_workdir probe raw with
+                | Error e -> Error e
+                | Ok a when String.is_empty a.Oasis_agent.workdir -> Ok None
+                | Ok a -> Ok (Some a.Oasis_agent.workdir)))
+    in
+    let race_infos = ref [] in
+    let race_setup =
+      if not race then Ok ()
+      else
+        match source_repo with
+        | None -> Error "race 需要 X-Oasis-Source-Repo 指向一个 git 仓库"
+        | Some repo ->
+            if Option.is_some workdir then
+              Error "race 不能用 X-Oasis-Workdir；每个席位使用自己的 worktree"
+            else if
+              List.any seats ~fn:(fun (_, s) ->
+                match s with Seat_account _ -> true | Seat_agent _ -> false)
+            then Error "race 只支持本地 agent 席位，不支持 API 账户"
+            else
+              match Oasis_git.head_commit repo with
+              | Error e -> Error ("cannot read HEAD: " ^ e)
+              | Ok base ->
+                  let rec create acc = function
+                    | [] -> Ok (List.rev acc)
+                    | (i, (_, seat)) :: rest ->
+                        let name =
+                          match seat with
+                          | Seat_agent a -> a.Oasis_agent.name
+                          | Seat_account _ -> "seat"
+                        in
+                        let label =
+                          (match race_id with Some id -> id | None -> "race")
+                          ^ "-" ^ Int.to_string i ^ "-" ^ safe_label name
+                        in
+                        (match
+                           Oasis_git.create_worktree ~label ~base_ref:base
+                             ~worktree_root:config.Oasis_config.worktree_root
+                             ~source_repo:repo ~thread_id:workspace ()
+                         with
+                         | Error e ->
+                             List.for_each acc ~fn:(fun (_, info) ->
+                               ignore
+                                 (Oasis_git.remove_worktree
+                                    ~source_repo:info.Oasis_git.source_repo
+                                    ~worktree_path:info.Oasis_git.worktree_path
+                                    ~branch:info.Oasis_git.branch
+                                    ~base_ref:info.Oasis_git.base_ref));
+                             Error e
+                         | Ok info -> create ((i, info) :: acc) rest)
+                  in
+                  (match create [] (List.enumerate seats) with
+                   | Ok infos ->
+                       race_infos := infos;
+                       Ok ()
+                   | Error e -> Error ("race worktree: " ^ e))
     in
     match shared with
     | Error e -> reject e
     | Ok shared -> (
+      match race_setup with
+      | Error e -> reject e
+      | Ok () ->
     let n = List.length seats in
     let seat_limit = if seat_timeout_s > 0 then seat_timeout_s else default_seat_timeout_s in
     let seat_timeout_error = "超过席位时限（" ^ Int.to_string seat_limit ^ "s），不再等待" in
@@ -323,7 +413,19 @@ let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : s
     List.enumerate seats
     |> List.for_each ~fn:(fun (i, (_, seat)) ->
       emit_attempt_started state ~request_id ~account:(seat_label seat);
-      let pid = spawn (fun () -> send parent (Committee_answer (i, call_seat state config ~workspace ?shared ~body seat)); Ok ()) in
+      let seat_dir =
+        if race then
+          List.find !race_infos ~fn:(fun (j, _) -> j = i)
+          |> Option.map ~fn:(fun (_, info) -> info.Oasis_git.worktree_path)
+        else None
+      in
+      let pid =
+        spawn (fun () ->
+          send parent
+            (Committee_answer
+               (i, call_seat state config ~workspace ?shared ?dir:seat_dir ~body seat));
+          Ok ())
+      in
       kids := (i, pid) :: !kids;
       ());
     let selector msg =
@@ -415,12 +517,75 @@ let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : s
         (List.map per_member ~fn:(fun (name, r) ->
           Json.obj [ ("account", Json.string name); ("ok", Json.bool (match r with Ok _ -> true | Error _ -> false)) ]))
     in
+    let race_seats =
+      if not race then []
+      else
+        List.enumerate seats
+        |> List.map ~fn:(fun (i, (_, seat)) ->
+          let name =
+            match seat with
+            | Seat_agent a -> a.Oasis_agent.name
+            | Seat_account a -> a.Oasis_config.name
+          in
+          let answer, status, error, latency =
+            match List.find results ~fn:(fun (j, _) -> j = i) with
+            | Some (_, Ok (t, lat)) -> (t, "ok", "", lat)
+            | Some (_, Error e) -> ("", "error", e, 0)
+            | None -> ("", "timeout", "超时未作答", 0)
+          in
+          let info =
+            List.find !race_infos ~fn:(fun (j, _) -> j = i)
+            |> Option.map ~fn:(fun (_, x) -> x)
+          in
+          {
+            Oasis_thread.seat_name = name;
+            worktree_path = (match info with Some x -> x.Oasis_git.worktree_path | None -> "");
+            branch = (match info with Some x -> x.Oasis_git.branch | None -> "");
+            base_ref = (match info with Some x -> x.Oasis_git.base_ref | None -> "");
+            answer;
+            status;
+            error;
+            latency_ms = latency;
+          })
+    in
+    let race_footer = if race then race_note race_seats else "" in
+    let race_record =
+      match race_id with
+      | Some id ->
+          Some
+            {
+              Oasis_thread.race_id = id;
+              request_id;
+              prompt = Oasis_steps.clip (Oasis_feed.last_user_text body) 6000;
+              source_repo =
+                (match !race_infos with
+                 | (_, info) :: _ -> info.Oasis_git.source_repo
+                 | [] -> (match source_repo with Some repo -> repo | None -> ""));
+              base_ref =
+                (match !race_infos with (_, info) :: _ -> info.Oasis_git.base_ref | [] -> "");
+              seats = race_seats;
+              summary = "";
+              created_ms = Oasis_signals.now_ms ();
+            }
+      | None -> None
+    in
+    let race_json_for = fun content ->
+      match race_record with
+      | Some r -> Oasis_thread.race_json { r with summary = Oasis_steps.clip content 8000 }
+      | None -> Json.null
+    in
     let cancelled_reply reason =
       unwatch_task state ~request_id;
       let text = cancel_text reason in
       emit_task_done ~cancelled:true ~error:text ~answer:sections state ~request_id ~chosen:None ~attempts:n ~ok:false;
       ( Net.Http.Status.from_int 499,
-        Json.obj [ ("error", Json.string (cancel_error reason)); ("message", Json.string text); ("members", members_json) ],
+        Json.obj
+          [
+            ("error", Json.string (cancel_error reason));
+            ("message", Json.string text);
+            ("members", members_json);
+            ("race", race_json_for text);
+          ],
         text )
     in
     let (status, payload, text) =
@@ -430,12 +595,22 @@ let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : s
         unwatch_task state ~request_id;
         let msg = "委员会成员都没能作答" in
         emit_task_done ~error:msg state ~request_id ~chosen:None ~attempts:n ~ok:false;
-        (Net.Http.Status.BadGateway, Json.obj [ ("error", Json.string msg); ("members", members_json) ], msg)
+        ( Net.Http.Status.BadGateway,
+          Json.obj
+            [
+              ("error", Json.string msg);
+              ("members", members_json);
+              ("race", race_json_for msg);
+            ],
+          msg )
     | [ (only, _) ] ->
         unwatch_task state ~request_id;
-        let content = "只有 " ^ only ^ " 给出了回答，无需汇总。\n\n" ^ sections in
+        let content = "只有 " ^ only ^ " 给出了回答，无需汇总。\n\n" ^ sections ^ race_footer in
         emit_task_done ~answer:content state ~request_id ~chosen:(Some only) ~attempts:n ~ok:true;
-        (Net.Http.Status.Ok, completion_json ~request_id ~content [ ("oasis", Json.obj [ ("members", members_json) ]) ], content)
+        ( Net.Http.Status.Ok,
+          completion_json ~request_id ~content
+            [ ("oasis", Json.obj [ ("members", members_json); ("race", race_json_for content) ]) ],
+          content )
     | _ ->
         let question = Oasis_feed.last_user_text body in
         let prompt = synthesis_prompt ~question answered in
@@ -496,21 +671,35 @@ let handle = fun (state : state) (ctx : Trail.ctx) (body : Json.t) ~(members : s
         | None ->
         let (chosen, content) =
           match summary with
-          | Some (s, text) -> (s, "## 汇总（" ^ s ^ "）\n\n" ^ text ^ "\n\n---\n\n" ^ sections)
+          | Some (s, text) -> (s, "## 汇总（" ^ s ^ "）\n\n" ^ text ^ "\n\n---\n\n" ^ sections ^ race_footer)
           | None ->
               let first = match answered with (name, _) :: _ -> name | [] -> "committee" in
               let lead =
                 if !synth_expired then "（汇总超过席位时限，以下为各家原文）\n\n"
                 else "（汇总失败：没有可用的汇总模型，以下为各家原文）\n\n"
               in
-              (first, lead ^ sections)
+              (first, lead ^ sections ^ race_footer)
         in
         emit_task_done ~answer:content state ~request_id ~chosen:(Some chosen) ~attempts:(n + 1) ~ok:true;
         ( Net.Http.Status.Ok,
           completion_json ~request_id ~content
-            [ ("oasis", Json.obj [ ("members", members_json); ("summarizer", Json.string chosen) ]) ],
+            [
+              ( "oasis",
+                Json.obj
+                  [
+                    ("members", members_json);
+                    ("summarizer", Json.string chosen);
+                    ("race", race_json_for content);
+                  ] );
+            ],
           content )
     in
+    (match race_record with
+     | Some r ->
+         Oasis_thread.add_race state.threads ~id:workspace
+           { r with summary = Oasis_steps.clip text 8000 };
+         Oasis_thread.save state.threads ~path:(threads_file state)
+     | None -> ());
     (status, payload, text)
     in
     let stream_on =
