@@ -68,6 +68,21 @@ let default_notify = {
   notify_min_interval_s = 30;
 }
 
+(** Human approval for agent tool calls. Off by default: existing agents run
+    headless with their configured permission flags. When enabled, Claude
+    Code is started with [--permission-prompt-tool mcp__oasis__approve], so
+    a tool call that needs permission becomes a durable approval request in
+    the dashboard instead of being auto-approved. *)
+type approval = {
+  approval_enabled: bool;
+  approval_timeout_s: int;  (** deny when nobody answers within this window *)
+}
+
+let default_approval = {
+  approval_enabled = false;
+  approval_timeout_s = 300;
+}
+
 type policy = {
   goal: string;
   routes: route list;
@@ -108,6 +123,7 @@ type t = {
   worktree_root: string;  (** parent directory for per-thread git worktrees *)
   auth_token_env: string option;
   notify: notify;
+  approval: approval;
   accounts: account list;
   agents: Oasis_agent.agent list;
   kb: Oasis_kb.model_kb list;
@@ -462,6 +478,24 @@ let load = fun path ->
                   notify_min_interval_s;
                 }
               in
+              let approval_fields =
+                field fields "approval" |> Option.and_then ~fn:Toml.get_table
+                |> Option.unwrap_or ~default:[]
+              in
+              let approval_enabled =
+                field approval_fields "enabled" |> Option.and_then ~fn:get_bool_like
+                |> Option.unwrap_or ~default:false
+              in
+              let approval_timeout_s =
+                field approval_fields "timeout_s" |> Option.and_then ~fn:Toml.get_int
+                |> Option.unwrap_or ~default:300
+              in
+              let approval_errors =
+                if approval_timeout_s <= 0 then
+                  [ "approval.timeout_s must be > 0" ]
+                else []
+              in
+              let approval = { approval_enabled; approval_timeout_s } in
               let account_parses =
                 field fields "accounts" |> Option.and_then ~fn:Toml.get_array
                 |> Option.unwrap_or ~default:[]
@@ -559,7 +593,7 @@ let load = fun path ->
               in
               let errors =
                 account_errors @ kb_errors @ route_errors @ agent_errors
-                @ notify_errors
+                @ notify_errors @ approval_errors
                 @ (match workspace_error with Some e -> [ e ] | None -> [])
               in
               if List.is_empty errors then
@@ -573,6 +607,7 @@ let load = fun path ->
                     worktree_root;
                     auth_token_env;
                     notify;
+                    approval;
                     accounts;
                     agents;
                     kb;

@@ -392,7 +392,9 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
   let busy =
     match prior with
     | Some th ->
-        Oasis_thread.has_running_turn th || Oasis_thread.has_open_gate th
+        Oasis_thread.has_running_turn th
+        || Oasis_thread.has_open_gate th
+        || Oasis_thread.has_open_approval th
     | None -> false
   in
   if busy then (
@@ -606,7 +608,7 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
         in
         handle_chat_agent ?pinned:pinned_agent ?resume:resume_sid
           ?prefer:(if String.equal last_mode "agent" && not (String.is_empty last_executor) then Some last_executor else None)
-          ?thread:prior ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id) ?workdir:requested_workdir
+          ?thread:prior ~thread_id ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id) ?workdir:requested_workdir
           ?worktree:worktree_path
           state ctx body ~category ~stream_requested ~request_id
   else

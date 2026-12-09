@@ -101,7 +101,7 @@ let curl_post = fun ~url ~headers ~body ->
   let program = if is_file "/usr/bin/curl" then "/usr/bin/curl" else "curl" in
   run_program ~program ~args ~grace_n:1200 ()
 
-let ntfy_notify = fun ~(config : Oasis_config.t) ~title ~agent ->
+let ntfy_notify = fun ~verb ~(config : Oasis_config.t) ~title ~agent ->
   let n = config.Oasis_config.notify in
   let headers =
     [ ("Title", "Oasis"); ("Tags", "bell"); ("Priority", "high") ]
@@ -115,7 +115,7 @@ let ntfy_notify = fun ~(config : Oasis_config.t) ~title ~agent ->
         | _ -> [])
   in
   curl_post ~url:n.notify_ntfy_url ~headers
-    ~body:("Oasis: " ^ title ^ " — " ^ agent ^ " 在等你回答")
+    ~body:("Oasis: " ^ title ^ " — " ^ agent ^ " 在等你" ^ verb)
 
 (** The webhook body deliberately has no question text. *)
 let webhook_payload = fun ~thread_id ~gate_id ~title ~agent ->
@@ -165,7 +165,7 @@ let notify_needs_you = fun ?(force = false) ~(config : Oasis_config.t)
       if not (String.is_empty n.notify_ntfy_url) then
         ignore
           (Runtime.spawn_blocked (fun () ->
-             (match ntfy_notify ~config ~title:subtitle ~agent:who with
+             (match ntfy_notify ~verb:"回答" ~config ~title:subtitle ~agent:who with
              | Ok detail -> record ~channel:"ntfy" ~ok:true ~detail
              | Error e -> record ~channel:"ntfy" ~ok:false ~detail:e);
              Ok ()));
@@ -175,6 +175,71 @@ let notify_needs_you = fun ?(force = false) ~(config : Oasis_config.t)
              (match
                 webhook_notify ~config ~thread_id ~gate_id ~title:subtitle
                   ~agent:who
+              with
+             | Ok detail -> record ~channel:"webhook" ~ok:true ~detail
+             | Error e -> record ~channel:"webhook" ~ok:false ~detail:e);
+             Ok ())))
+
+(** The approval webhook also carries no tool arguments, only the thread,
+    the approval id and the agent. *)
+let approval_webhook_payload = fun ~thread_id ~approval_id ~title ~agent
+    ~tool ->
+  Json.obj
+    [
+      ("type", Json.string "needs_approval");
+      ("thread", Json.string thread_id);
+      ("approval", Json.string approval_id);
+      ("title", Json.string title);
+      ("agent", Json.string agent);
+      ("tool", Json.string tool);
+      ("state", Json.string "waiting_approval");
+      ("created_ms", Json.int (now_ms ()));
+    ]
+
+let notify_needs_approval = fun ?(force = false) ~(config : Oasis_config.t)
+    ~thread_id ~approval_id ~title ~agent ~tool () ->
+  let n = config.Oasis_config.notify in
+  if n.notify_enabled then
+    let interval_ms = max 0 n.notify_min_interval_s * 1000 in
+    if force || should_notify ~thread_id ~gate_id:approval_id ~min_interval_ms:interval_ms
+    then (
+      let subtitle =
+        let t = String.trim title in
+        if String.is_empty t then thread_id else Oasis_steps.clip t 80
+      in
+      let who =
+        let a = String.trim agent in
+        if String.is_empty a then "agent" else a
+      in
+      let body =
+        who ^ " 请求批准 " ^ Oasis_steps.clip (String.trim tool) 60
+      in
+      if n.notify_macos then
+        ignore
+          (Runtime.spawn_blocked (fun () ->
+             (match macos_notify ~title:subtitle ~body with
+             | Ok detail -> record ~channel:"macos" ~ok:true ~detail
+             | Error e -> record ~channel:"macos" ~ok:false ~detail:e);
+             Ok ()));
+      if not (String.is_empty n.notify_ntfy_url) then
+        ignore
+          (Runtime.spawn_blocked (fun () ->
+             (match ntfy_notify ~verb:"批准" ~config ~title:subtitle ~agent:who with
+             | Ok detail -> record ~channel:"ntfy" ~ok:true ~detail
+             | Error e -> record ~channel:"ntfy" ~ok:false ~detail:e);
+             Ok ()));
+      if not (String.is_empty n.notify_webhook_url) then
+        ignore
+          (Runtime.spawn_blocked (fun () ->
+             let payload =
+               Json.to_string
+                 (approval_webhook_payload ~thread_id ~approval_id
+                    ~title:subtitle ~agent:who ~tool)
+             in
+             (match
+                curl_post ~url:n.notify_webhook_url
+                  ~headers:[ ("Content-Type", "application/json") ]
+                  ~body:payload
               with
              | Ok detail -> record ~channel:"webhook" ~ok:true ~detail
              | Error e -> record ~channel:"webhook" ~ok:false ~detail:e);

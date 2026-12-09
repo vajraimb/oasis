@@ -223,7 +223,8 @@ let run_next_queued = fun (state : state) ~thread_id ->
       match Oasis_thread.get state.threads thread_id with
       | Some current
         when (not (Oasis_thread.has_running_turn current))
-             && not (Oasis_thread.has_open_gate current) -> (
+             && (not (Oasis_thread.has_open_gate current))
+             && not (Oasis_thread.has_open_approval current) -> (
           match Oasis_thread.pop_queue state.threads ~id:thread_id with
           | Some q ->
               let headers =
@@ -237,6 +238,7 @@ let drain_thread = fun (state : state) (th : Oasis_thread.thread) ->
   if busy th.Oasis_thread.id then ()
   else if Oasis_thread.has_running_turn th then ()
   else if Oasis_thread.has_open_gate th then ()
+  else if Oasis_thread.has_open_approval th then ()
   else
     match Oasis_thread.pending_gate th with
     | Some g ->
