@@ -4030,6 +4030,26 @@ let json_int = fun j k ->
 let thread_turns = fun j ->
   Json.get_field "turns" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
 
+let wait_thread_running = fun ~port ~thread ->
+  let rec loop n =
+    if n <= 0 then Error "thread never started running"
+    else
+      match gw_get ~port ~path:("/api/thread?id=" ^ thread) with
+      | Error e -> Error e
+      | Ok (status, body) ->
+          if not (status = 200) then Error ("thread HTTP " ^ Int.to_string status)
+          else (
+            match Json.from_string body |> Result.to_option with
+            | None -> Error "thread JSON parse failed"
+            | Some j ->
+                let turns = thread_turns j in
+                if List.any turns ~fn:(fun x -> String.equal (json_str x "status") "running") then Ok j
+                else (
+                  Oasis.Proc.pause_ms 100;
+                  loop (n - 1)))
+  in
+  loop 100
+
 let wait_thread_done = fun ~port ~thread ~want_turns ->
   let rec loop n =
     if n <= 0 then Error "thread did not finish"
@@ -4323,6 +4343,337 @@ let test_gateway_review_rejects_running_turn = fun _ctx ->
                   match wait_thread_done ~port:gw.port ~thread:th ~want_turns:1 with
                   | Error e -> Error e
                   | Ok _ -> Ok ())))
+
+let test_gateway_queue_while_running = fun _ctx ->
+  let agent =
+    mk_agent ~command:(fix "agent_pause.sh") ~args:[ "{prompt}" ]
+      ~timeout_s:10 "agent_pause"
+  in
+  let config =
+    mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+      ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      let post headers text =
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:(("Content-Type", "application/json") :: headers)
+          ~body:(chat_body text)
+      in
+      let _ =
+        spawn (fun () ->
+            let _ =
+              post
+                [ ("X-Oasis-Agent", "agent_pause"); ("X-Oasis-Timeout", "1") ]
+                "first"
+            in
+            Ok ())
+      in
+      let rec wait_thread n =
+        if n <= 0 then Error "no thread started"
+        else
+          match latest_thread ~port:gw.port with
+          | Ok th when not (String.is_empty th) -> Ok th
+          | _ ->
+              Oasis.Proc.pause_ms 100;
+              wait_thread (n - 1)
+      in
+      match wait_thread 50 with
+      | Error e -> Error e
+      | Ok th -> (
+          match post [ ("X-Oasis-Thread", th) ] "second" with
+          | Error e -> Error e
+          | Ok (status, body) ->
+              Test.assert_equal ~expected:202 ~actual:status;
+              Test.assert_equal ~expected:true
+                ~actual:(String.contains body "\"queued\":true");
+              Test.assert_equal ~expected:true
+                ~actual:(String.contains body "\"position\":1");
+              (match
+                 wait_thread_done ~port:gw.port ~thread:th ~want_turns:2
+               with
+              | Error e -> Error e
+              | Ok tj ->
+                  let turns = thread_turns tj in
+                  Test.assert_equal ~expected:2 ~actual:(List.length turns);
+                  (match List.head (List.rev turns) with
+                  | Some last ->
+                      Test.assert_equal ~expected:"ok"
+                        ~actual:(json_str last "status");
+                      Test.assert_equal ~expected:true
+                        ~actual:(String.contains (json_str last "prompt") "second");
+                      Ok ()
+                  | None -> Error "no turns"))))
+
+let test_gateway_durable_gate_resumes_agent = fun _ctx ->
+  let agent =
+    {
+      (mk_agent ~command:(fix "agent_review.sh") ~args:[ "{prompt}" ]
+         "agent_r") with
+      Agent.resume_args = [ "--resume"; "{session}" ];
+    }
+  in
+  let config =
+    mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+      ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      let post headers text =
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:(("Content-Type", "application/json") :: headers)
+          ~body:(chat_body text)
+      in
+      match post [ ("X-Oasis-Agent", "agent_r") ] "first" with
+      | Error e -> Error e
+      | Ok (status, _) ->
+          Test.assert_equal ~expected:200 ~actual:status;
+          (match latest_thread ~port:gw.port with
+          | Error e -> Error e
+          | Ok th ->
+              let ask =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"oasis_ask_user\",\"arguments\":{\"from_agent\":\"agent_r\",\"question\":\"which file?\",\"options\":[\"a\",\"b\"]}}}"
+              in
+              (match
+                 gw_post ~port:gw.port ~path:"/mcp"
+                   ~headers:[ ("Content-Type", "application/json") ]
+                   ~body:ask
+               with
+              | Error e -> Error e
+              | Ok (status, body) ->
+                  Test.assert_equal ~expected:200 ~actual:status;
+                  Test.assert_equal ~expected:true
+                    ~actual:(String.contains body "gate gt-");
+                  (match gw_get ~port:gw.port ~path:"/api/needs" with
+                  | Error e -> Error e
+                  | Ok (status, needs_body) ->
+                      Test.assert_equal ~expected:200 ~actual:status;
+                      (match
+                         Json.from_string needs_body |> Result.to_option
+                       with
+                      | None -> Error "needs JSON parse failed"
+                      | Some nj ->
+                          Test.assert_equal ~expected:1
+                            ~actual:(json_int nj "count");
+                          let items =
+                            Json.get_field "items" nj
+                            |> Option.and_then ~fn:Json.get_array
+                            |> Option.unwrap_or ~default:[]
+                          in
+                          (match List.head items with
+                          | None -> Error "no needs item"
+                          | Some item ->
+                              let gate =
+                                Json.get_field "gate" item
+                                |> Option.unwrap_or ~default:(Json.obj [])
+                              in
+                              let gate_id = json_str gate "id" in
+                              Test.assert_equal ~expected:true
+                                ~actual:(String.starts_with ~prefix:"gt-" gate_id);
+                              Test.assert_equal ~expected:"which file?"
+                                ~actual:(json_str gate "question");
+                              let answer =
+                                Json.to_string
+                                  (Json.obj
+                                    [
+                                      ("thread", Json.string th);
+                                      ("gate", Json.string gate_id);
+                                      ("answer", Json.string "a");
+                                    ])
+                              in
+                              (match
+                                 gw_post ~port:gw.port
+                                   ~path:"/api/gate/answer"
+                                   ~headers:
+                                     [ ("Content-Type", "application/json") ]
+                                   ~body:answer
+                               with
+                              | Error e -> Error e
+                              | Ok (status, answer_body) ->
+                                  Test.assert_equal ~expected:202
+                                    ~actual:status;
+                                  Test.assert_equal ~expected:true
+                                    ~actual:
+                                      (String.contains answer_body
+                                         "\"resumed\":true");
+                                  (match
+                                     wait_thread_done ~port:gw.port
+                                       ~thread:th ~want_turns:2
+                                   with
+                                  | Error e -> Error e
+                                  | Ok tj ->
+                                      let turns = thread_turns tj in
+                                      (match
+                                         List.head (List.rev turns)
+                                       with
+                                      | Some last ->
+                                          let prompt =
+                                            json_str last "prompt"
+                                          in
+                                          let last_answer =
+                                            json_str last "answer"
+                                          in
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains prompt
+                                                 "which file?");
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains prompt "用户回答");
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains last_answer
+                                                 "--resume sess-42");
+                                          (* first answer wins *)
+                                          (match
+                                             gw_post ~port:gw.port
+                                               ~path:"/api/gate/answer"
+                                               ~headers:
+                                                 [
+                                                   ( "Content-Type",
+                                                     "application/json" );
+                                                 ]
+                                               ~body:answer
+                                           with
+                                          | Error e -> Error e
+                                          | Ok (status, _) ->
+                                              Test.assert_equal
+                                                ~expected:409
+                                                ~actual:status;
+                                              Ok ())
+                                      | None -> Error "no turns")))))))))
+
+let test_gateway_gate_answer_during_running_turn = fun _ctx ->
+  let agent =
+    mk_agent ~command:(fix "agent_pause.sh") ~args:[ "{prompt}" ]
+      ~timeout_s:10 "agent_pause"
+  in
+  let config =
+    mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+      ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      let post headers text =
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:(("Content-Type", "application/json") :: headers)
+          ~body:(chat_body text)
+      in
+      let _ =
+        spawn (fun () ->
+            let _ =
+              post
+                [ ("X-Oasis-Agent", "agent_pause"); ("X-Oasis-Timeout", "1") ]
+                "first"
+            in
+            Ok ())
+      in
+      let rec wait_thread n =
+        if n <= 0 then Error "no thread started"
+        else
+          match latest_thread ~port:gw.port with
+          | Ok th when not (String.is_empty th) -> Ok th
+          | _ ->
+              Oasis.Proc.pause_ms 100;
+              wait_thread (n - 1)
+      in
+      match wait_thread 50 with
+      | Error e -> Error e
+      | Ok th -> (
+          match wait_thread_running ~port:gw.port ~thread:th with
+          | Error e -> Error e
+          | Ok _ ->
+              let ask =
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"oasis_ask_user\",\"arguments\":{\"from_agent\":\"agent_pause\",\"question\":\"continue?\",\"thread\":\""
+                ^ th ^ "\"}}}"
+              in
+              (match
+                 gw_post ~port:gw.port ~path:"/mcp"
+                   ~headers:[ ("Content-Type", "application/json") ]
+                   ~body:ask
+               with
+              | Error e -> Error e
+              | Ok (status, _) ->
+                  Test.assert_equal ~expected:200 ~actual:status;
+                  (match gw_get ~port:gw.port ~path:"/api/needs" with
+                  | Error e -> Error e
+                  | Ok (status, needs_body) ->
+                      Test.assert_equal ~expected:200 ~actual:status;
+                      (match Json.from_string needs_body |> Result.to_option with
+                      | None -> Error "needs JSON parse failed"
+                      | Some nj ->
+                          let items =
+                            Json.get_field "items" nj
+                            |> Option.and_then ~fn:Json.get_array
+                            |> Option.unwrap_or ~default:[]
+                          in
+                          (match List.head items with
+                          | None -> Error "no needs item"
+                          | Some item ->
+                              let gate =
+                                Json.get_field "gate" item
+                                |> Option.unwrap_or ~default:(Json.obj [])
+                              in
+                              let gate_id = json_str gate "id" in
+                              let answer =
+                                Json.to_string
+                                  (Json.obj
+                                    [
+                                      ("thread", Json.string th);
+                                      ("gate", Json.string gate_id);
+                                      ("answer", Json.string "yes");
+                                    ])
+                              in
+                              (match
+                                 gw_post ~port:gw.port
+                                   ~path:"/api/gate/answer"
+                                   ~headers:
+                                     [ ("Content-Type", "application/json") ]
+                                   ~body:answer
+                               with
+                              | Error e -> Error e
+                              | Ok (status, answer_body) ->
+                                  Test.assert_equal ~expected:202
+                                    ~actual:status;
+                                  Test.assert_equal ~expected:true
+                                    ~actual:
+                                      (String.contains answer_body
+                                         "\"resumed\":false");
+                                  Test.assert_equal ~expected:true
+                                    ~actual:
+                                      (String.contains answer_body
+                                         "\"delivered\":true");
+                                  (match
+                                     wait_thread_done ~port:gw.port
+                                       ~thread:th ~want_turns:2
+                                   with
+                                  | Error e -> Error e
+                                  | Ok tj ->
+                                      (match
+                                         List.head
+                                           (List.rev (thread_turns tj))
+                                       with
+                                      | Some last ->
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains
+                                                 (json_str last "prompt")
+                                                 "continue?");
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains
+                                                 (json_str last "prompt")
+                                                 "yes");
+                                          Test.assert_equal ~expected:true
+                                            ~actual:
+                                              (String.contains
+                                                 (json_str last "answer")
+                                                 "paused-done");
+                                          Ok ()
+                                      | None -> Error "no turns")))))))))
 
 let test_git_worktree_isolation_and_diff = fun _ctx ->
   let repo = unique_dir "git-repo" in
@@ -4690,12 +5041,147 @@ let no_choices : Setup.choices = { enable_accounts = []; enable_agents = []; add
 let user_config =
   "# my notes\n\n[server]\nport = 9899 # keep\n\n[[accounts]]\nname = \"mine\"\nprovider = \"deepseek\"\nbase_url = \"https://api.deepseek.com\"\napi_key_env = \"MY_KEY\"\nmodels = [\n  \"deepseek-v4-pro\",\n]\n\n[[routes]]\ncategory = \"general\"\naccounts = [\n  \"mine\", # main\n]\n"
 
+let test_thread_gate_first_answer_wins = fun _ctx ->
+  let t = Oasis.Thread.create () in
+  Oasis.Thread.ensure t ~id:"th-gate" ~title:"gate";
+  let gate_id =
+    Oasis.Thread.add_gate t ~id:"th-gate" ~question:"which file?"
+      ~options:[ "a"; "b" ] ~asked_by:"agent_r" ~request_id:"req-1"
+  in
+  let th0 = Oasis.Thread.get t "th-gate" |> Option.unwrap in
+  Test.assert_equal ~expected:"waiting_input"
+    ~actual:(Oasis.Thread.state_of th0);
+  match
+    Oasis.Thread.answer_gate t ~id:"th-gate" ~gate_id ~answer:"first"
+  with
+  | Oasis.Thread.Gate_answered g ->
+      Test.assert_equal ~expected:"answered" ~actual:g.Oasis.Thread.status;
+      Test.assert_equal ~expected:"first" ~actual:g.Oasis.Thread.answer;
+      (
+        match
+          Oasis.Thread.answer_gate t ~id:"th-gate" ~gate_id
+            ~answer:"second"
+        with
+        | Oasis.Thread.Gate_already_answered g2 ->
+            Test.assert_equal ~expected:"first" ~actual:g2.Oasis.Thread.answer;
+            let th = Oasis.Thread.get t "th-gate" |> Option.unwrap in
+            Test.assert_equal ~expected:"idle"
+              ~actual:(Oasis.Thread.state_of th);
+            let dir = unique_dir "thread-gate-persist" in
+            let _ =
+              Fs.create_dir_all (Path.from_string dir |> Result.unwrap)
+            in
+            Oasis.Thread.save t ~path:(dir ^ "/threads.json");
+            let loaded = Oasis.Thread.create () in
+            Oasis.Thread.load loaded ~path:(dir ^ "/threads.json");
+            let th2 = Oasis.Thread.get loaded "th-gate" |> Option.unwrap in
+            (match Oasis.Thread.find_gate th2 ~gate_id with
+            | Some g3 ->
+                Test.assert_equal ~expected:"answered"
+                  ~actual:g3.Oasis.Thread.status;
+                Test.assert_equal ~expected:"first"
+                  ~actual:g3.Oasis.Thread.answer;
+                Ok ()
+            | None -> Error "gate did not persist")
+        | _ -> Error "second answer should not overwrite the first")
+  | _ -> Error "first answer was not stored"
+
+let test_thread_queue_fifo_and_persist = fun _ctx ->
+  let dir = unique_dir "thread-queue" in
+  let _ =
+    Fs.create_dir_all (Path.from_string dir |> Result.unwrap)
+  in
+  let t = Oasis.Thread.create () in
+  Oasis.Thread.ensure t ~id:"th-q" ~title:"queue";
+  let body prompt =
+    Json.to_string
+      (Json.obj
+        [
+          ( "messages",
+            Json.array
+              [
+                Json.obj
+                  [
+                    ("role", Json.string "user");
+                    ("content", Json.string prompt);
+                  ];
+              ] );
+        ])
+  in
+  let q1 =
+    Oasis.Thread.enqueue t ~id:"th-q" ~prompt:"one" ~body:(body "one")
+      ~headers:[ ("X-Oasis-Mode", "agent") ]
+  in
+  let q2 =
+    Oasis.Thread.enqueue t ~id:"th-q" ~prompt:"two" ~body:(body "two")
+      ~headers:[ ("X-Oasis-Mode", "agent") ]
+  in
+  (match (q1, q2) with
+  | (Ok _, Ok _) ->
+      (match Oasis.Thread.pop_queue t ~id:"th-q" with
+      | Some q ->
+          Test.assert_equal ~expected:"one" ~actual:q.Oasis.Thread.prompt;
+          Oasis.Thread.save t ~path:(dir ^ "/threads.json");
+          let loaded = Oasis.Thread.create () in
+          Oasis.Thread.load loaded ~path:(dir ^ "/threads.json");
+          let th = Oasis.Thread.get loaded "th-q" |> Option.unwrap in
+          Test.assert_equal ~expected:1
+            ~actual:(Oasis.Thread.queue_len th);
+          (match th.Oasis.Thread.queue with
+          | [ q' ] ->
+              Test.assert_equal ~expected:"two"
+                ~actual:q'.Oasis.Thread.prompt;
+              Test.assert_equal ~expected:[ ("X-Oasis-Mode", "agent") ]
+                ~actual:q'.Oasis.Thread.headers;
+              Ok ()
+          | _ -> Error "queue did not persist")
+      | None -> Error "queue pop returned nothing")
+  | _ -> Error "enqueue failed")
+
+let test_thread_state_machine = fun _ctx ->
+  let t = Oasis.Thread.create () in
+  let turn id status =
+    {
+      Oasis.Thread.request_id = id;
+      prompt = id;
+      answer = "";
+      executor = "agent";
+      mode = "agent";
+      status;
+      finished_ms = 0;
+    }
+  in
+  Oasis.Thread.ensure t ~id:"th-idle" ~title:"idle";
+  Oasis.Thread.ensure t ~id:"th-run" ~title:"run";
+  Oasis.Thread.append_turn t ~id:"th-run" (turn "r1" "running");
+  Oasis.Thread.ensure t ~id:"th-done" ~title:"done";
+  Oasis.Thread.append_turn t ~id:"th-done" (turn "r2" "ok");
+  Oasis.Thread.ensure t ~id:"th-wait" ~title:"wait";
+  Oasis.Thread.append_turn t ~id:"th-wait" (turn "r3" "ok");
+  ignore
+    (Oasis.Thread.add_gate t ~id:"th-wait" ~question:"q" ~options:[]
+       ~asked_by:"agent" ~request_id:"r3");
+  Oasis.Thread.ensure t ~id:"th-queued" ~title:"queued";
+  Oasis.Thread.append_turn t ~id:"th-queued" (turn "r4" "ok");
+  ignore
+    (Oasis.Thread.enqueue t ~id:"th-queued" ~prompt:"later"
+       ~body:"{}" ~headers:[]);
+  let state id =
+    Oasis.Thread.get t id |> Option.unwrap |> Oasis.Thread.state_of
+  in
+  Test.assert_equal ~expected:"idle" ~actual:(state "th-idle");
+  Test.assert_equal ~expected:"running" ~actual:(state "th-run");
+  Test.assert_equal ~expected:"done" ~actual:(state "th-done");
+  Test.assert_equal ~expected:"waiting_input" ~actual:(state "th-wait");
+  Test.assert_equal ~expected:"queued" ~actual:(state "th-queued");
+  Ok ()
+
 let test_thread_history_oldest_first = fun _ctx ->
   let turn prompt =
     { Oasis.Thread.request_id = prompt; prompt; answer = "a-" ^ prompt; executor = "x"; mode = "chat"; status = "ok"; finished_ms = 0 }
   in
   let th : Oasis.Thread.thread =
-    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = [] }
+    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; gates = []; queue = [] }
   in
   let contents =
     Oasis.Thread.history_messages th
@@ -5738,6 +6224,12 @@ let tests =
     case "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
     case ~size:Test.Large "agent: tree dies with the gateway" test_agent_dies_with_gateway;
     case "thread: running turns become interrupted on restart" test_thread_marks_interrupted_turns;
+    case "thread: gate first answer wins" test_thread_gate_first_answer_wins;
+    case "thread: queue fifo and persistence" test_thread_queue_fifo_and_persist;
+    case "thread: unified task states" test_thread_state_machine;
+    case ~size:Test.Large "gateway: follow-up queues while a turn runs" test_gateway_queue_while_running;
+    case ~size:Test.Large "gateway: durable gate resumes the same agent" test_gateway_durable_gate_resumes_agent;
+    case ~size:Test.Large "gateway: gate answer reaches a running turn" test_gateway_gate_answer_during_running_turn;
     case ~size:Test.Large "gateway: delete a conversation" test_gateway_delete_thread;
     case ~size:Test.Large "gateway: agents run in the conversation's own workspace" test_gateway_agent_runs_in_task_workspace;
     case ~size:Test.Large "gateway: worktree diff and line review resume the same agent" test_gateway_worktree_diff_and_review;

@@ -242,8 +242,8 @@ daily 语义）是**每 30s 烧一次请求并污染时延 EMA**。0.3 区分三
 |---|---|
 | `POST /v1/chat/completions` | OpenAI 兼容（流式 SSE / 非流式）；头 `X-Oasis-Category` `X-Oasis-Goal` `X-Oasis-Mode` `X-Oasis-Session`；可选 `X-Oasis-Source`（来源标签，默认 `api`）、`X-Oasis-Client-Ref`（原样回显在 `task_started`，供控制台关联自己发起的请求）、`X-Oasis-Agent`（指定 agent）、`X-Oasis-Committee`（委员会成员，§2.4）、`X-Oasis-Thread`（续接对话，§2.6.2；响应头回传本轮所属的对话 id） |
 | `GET /v1/models` | KB 模型列表 |
-| `POST /mcp` | MCP（JSON-RPC 2.0 / Streamable HTTP 简化）11 工具：oasis_ask、oasis_agent_task、oasis_task_status、oasis_status、oasis_decisions、oasis_send_message、oasis_check_inbox、oasis_ask_user、oasis_activity、oasis_agents、oasis_models |
-| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id；不存在 404）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
+| `POST /mcp` | MCP（JSON-RPC 2.0 / Streamable HTTP 简化）11 工具：oasis_ask、oasis_agent_task、oasis_task_status、oasis_status、oasis_decisions、oasis_send_message、oasis_check_inbox、oasis_ask_user（可持久化 gate）、oasis_activity、oasis_agents、oasis_models |
+| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate 的「需要你」列表）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
 | `WS /ws` | 实时推送：decision + 事件流（task_started → routed → attempt_started → attempt_finished → **[0.3 新增]** handoff → task_done，以及 agent 的 `agent_step`） |
 | `GET /` | 控制台（§2.6）：工作台（任务列表 / 任务详情 / 需要你处理 + 资源）与诊断页（账户明细、原始决策、过程图、agent 盘点、会话活动、收件箱） |
 
@@ -288,8 +288,8 @@ agent 回答文字。路由说明与切换说明在服务端生成人话（"交�
   可在 `[[agents]]` 里用 `resume_args` 覆盖。换了 agent 或没有会话 id 时退回到「历史文本 + 新问题」
 - **控制台**：任务列表按对话分组（一行一个对话，显示轮数；只在 `threads.json` 里的旧对话标「历史」），
   详情里有轮次切换、「对话 · n 轮」页签和底部续接输入框（显示这一轮会交给谁、是否续接 CLI 会话）；
-  上一轮还在执行时不能续接
-- 限制：MCP 工具暂不支持 thread；任务流的执行过程不落盘，历史对话只能看问答
+  上一轮还在执行时，续接消息会排队，等这一轮结束后按顺序执行（§2.6.6）
+- 限制：MCP 的 agent 任务仍不支持 thread（`oasis_ask_user` 支持显式 thread 或按 agent 推断）；任务流的执行过程不落盘，历史对话只能看问答
 
 #### 2.6.3 任务工作目录（workspace）
 
@@ -315,6 +315,35 @@ agent 回答文字。路由说明与切换说明在服务端生成人话（"交�
   同一 CLI 会话；当前轮还在跑时返回 409，不打断它。`POST /api/thread/review/resolve` 标记评论已处理。
 - 删除工作树只执行 `git worktree remove`；未合并回基线的分支保留并在响应 `branches_kept` 里说明，不执行 `git branch -D`。
 - 限制：agent 仍可以按绝对路径写到别处，目录只是默认位置，不是沙箱
+
+#### 2.6.6 统一任务状态、提问 gate 与排队
+
+对话新增两个可选列表，旧 `threads.json` 缺字段按空处理：
+
+- `gates`：`{id, question, options, answer, asked_by, request_id, created_ms, answered_ms, status, resume_pending}`。
+  `status` 为 `open` / `answered` / `cancelled`；**首个回答生效**，后到的回答返回 409 并带上第一个回答。
+- `queue`：`{id, prompt, body, headers, created_ms}`。保存原始请求和路由头，调度器用同一套
+  `/v1/chat/completions` 路径重放，因此 worktree、agent CLI 会话、路由和普通续接完全一致。
+
+统一状态由 `Oasis_thread.state_of` 计算，`/api/threads` 的 `state` 字段和 `/api/thread` 都返回：
+
+`running`（有轮次在跑）→ `waiting_input`（有 open gate）→ `queued`（有待续的 gate 或排队消息）→
+`done` / `failed` / `cancelled` / `interrupted` / `idle`。`waiting_approval` 预留给后续的权限审批。
+旧字段 `status` 保留为最后一轮的原始状态，客户端可继续读。
+
+- **当前轮还在跑时**：`POST /v1/chat/completions` 带 `X-Oasis-Thread` 不再插进正在跑的进程，而是落盘到
+  `queue` 并返回 `202 {queued:true, queue_id, position, message}`；有 open gate 但没有轮次在跑时同样排队，
+  避免绕过问题。每 1 秒的调度器在轮次结束后取最早一条重放；队列上限 10 条、单条 body 上限 64 KB。
+- **`oasis_ask_user`**：MCP 工具新增可选 `thread` / `request_id` / `options`。有活动对话时写一条 gate
+  （`asked_by` 为提问 agent），广播 `needs_input`；没有对话时退回普通 inbox 消息并明确说明不能续接。
+  gate 落盘，重启后仍在。
+- `GET /api/needs`：所有 open gate，供控制台和 iOS 的「需要你」；`POST /api/gate/answer {thread, gate, answer}`：
+  回答写入 gate；当前轮还在跑时把回答送进提问 agent 的 inbox，并在轮次结束后自动续接；没有轮次在跑时
+  立即用同一 thread、同一 worktree、同一 CLI 会话开下一轮（没有会话就带 transcript）。返回 `202`。
+  `POST /api/gate/cancel {thread, gate}` 忽略问题。
+- `GET /api/thread/queue?thread=` 看排队；`POST /api/thread/queue/remove {thread, id}` 移除尚未开始的一条。
+- 控制台任务列表顶部有「需要你」卡片和筛选；详情显示 gate 问题、可选答案、回答框和排队列表；
+  续接框在当前轮运行时不再禁用，而是提示「发送会排队」。
 
 #### 2.6.5 网关重启与删除
 

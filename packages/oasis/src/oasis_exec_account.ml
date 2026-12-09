@@ -359,6 +359,24 @@ let resolve_worktree = fun (state : state) ~thread_id ~source_repo ->
                            info.Oasis_git.branch,
                            info.Oasis_git.base_ref ))))
 
+(** Headers worth replaying when a follow-up waited in the queue. The thread
+    id is added by the scheduler; a stale resume id is not kept because the
+    thread already knows the agent's CLI session. *)
+let queued_headers = fun (ctx : Trail.ctx) ->
+  [
+    "X-Oasis-Mode";
+    "X-Oasis-Agent";
+    "X-Oasis-Category";
+    "X-Oasis-Goal";
+    "X-Oasis-Workdir";
+    "X-Oasis-Source-Repo";
+    "X-Oasis-Committee";
+    "X-Oasis-Source";
+    "X-Oasis-Client-Ref";
+  ]
+  |> List.filter_map ~fn:(fun name ->
+         get_header ctx name |> Option.map ~fn:(fun v -> (name, v)))
+
 let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
   let config = Sync.Atomic.get state.config in
   let raw_body = parse_json_body ctx in
@@ -371,6 +389,59 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
     Oasis_thread.get state.threads thread_id
     |> Option.and_then ~fn:(fun th -> if List.is_empty th.Oasis_thread.turns then None else Some th)
   in
+  let busy =
+    match prior with
+    | Some th ->
+        Oasis_thread.has_running_turn th || Oasis_thread.has_open_gate th
+    | None -> false
+  in
+  if busy then (
+    let ctx =
+      Trail.put_resp_header ctx ~name:"X-Oasis-Thread" ~value:thread_id
+    in
+    let text = Oasis_feed.last_user_text raw_body in
+    let body =
+      Net.Http.Request.body_string ctx.req |> Option.unwrap_or ~default:""
+    in
+    match
+      Oasis_thread.enqueue state.threads ~id:thread_id
+        ~prompt:(Oasis_feed.title_of_text text) ~body
+        ~headers:(queued_headers ctx)
+    with
+    | Error e ->
+        Trail.json ~status:Net.Http.Status.BadRequest ctx
+          (Json.obj [ ("error", Json.string e); ("thread", Json.string thread_id) ])
+    | Ok queue_id ->
+        Oasis_thread.save state.threads ~path:(threads_file state);
+        let position =
+          Oasis_thread.get state.threads thread_id
+          |> Option.map ~fn:Oasis_thread.queue_len
+          |> Option.unwrap_or ~default:1
+        in
+        broadcast_event state ~type_:"thread_queued" ~request_id:""
+          ~data:
+            (Json.obj
+              [
+                ("thread", Json.string thread_id);
+                ("queue_id", Json.string queue_id);
+                ("position", Json.int position);
+                ("prompt", Json.string (Oasis_steps.clip text 400));
+              ]);
+        Trail.json ~status:(Net.Http.Status.from_int 202) ctx
+          (Json.obj
+            [
+              ("ok", Json.bool true);
+              ("queued", Json.bool true);
+              ("thread", Json.string thread_id);
+              ("queue_id", Json.string queue_id);
+              ("position", Json.int position);
+              (
+                "message",
+                Json.string
+                  "当前轮还在跑，消息已排队；这一轮结束后按顺序执行。"
+              );
+            ])
+  ) else
   let last_turn = Option.and_then prior ~fn:Oasis_thread.last_turn in
   let source_repo = source_repo_of ctx prior in
   let body = match prior with Some th -> with_history raw_body th | None -> raw_body in

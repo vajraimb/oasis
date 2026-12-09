@@ -33,6 +33,36 @@ type review_comment = {
   resolved: bool;
 }
 
+(** A question an agent asked the user. The gate is durable: it survives a
+    gateway restart, the first answer wins, and an answer either reaches the
+    live agent's inbox or starts a follow-up turn on the same thread. *)
+type gate = {
+  gate_id: string;
+  question: string;
+  options: string list;
+  answer: string;
+  asked_by: string;
+  request_id: string;
+  created_ms: int;
+  answered_ms: int;
+  status: string;  (** "open" | "answered" | "cancelled" *)
+  resume_pending: bool;  (** answered while a turn was running *)
+}
+
+(** A follow-up that arrived while the thread was busy. [body] is the original
+    request JSON; [headers] are the routing hints needed to replay it. *)
+type queued_message = {
+  queue_id: string;
+  prompt: string;
+  body: string;
+  headers: (string * string) list;
+  created_ms: int;
+}
+
+let max_queue = 10
+
+let max_queued_body = 64 * 1024
+
 type thread = {
   id: string;
   title: string;
@@ -48,6 +78,8 @@ type thread = {
   branch: string;  (** oasis/<thread-id> when a worktree exists *)
   base_ref: string;  (** commit the worktree was created from, not a branch name *)
   reviews: review_comment list;  (** line comments, oldest first *)
+  gates: gate list;  (** questions waiting for the user, oldest first *)
+  queue: queued_message list;  (** follow-ups waiting for a free turn, oldest first *)
 }
 
 type t = (string, thread) ConcurrentHashMap.t
@@ -91,6 +123,8 @@ let ensure = fun (t : t) ~id ~title ->
              branch = "";
              base_ref = "";
              reviews = [];
+             gates = [];
+             queue = [];
            }, ()))
 
 let append_turn = fun (t : t) ~id (turn : turn) ->
@@ -180,6 +214,209 @@ let session_of = fun (th : thread) ~agent ->
 
 let last_turn = fun (th : thread) -> List.head (List.rev th.turns)
 
+(* ---------- gates and queue ---------- *)
+
+let new_gate_id = fun () ->
+  let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
+  "gt-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
+
+let new_queue_id = fun () ->
+  let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
+  "q-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
+
+let open_gates = fun (th : thread) ->
+  List.filter th.gates ~fn:(fun g -> String.equal g.status "open")
+
+let has_open_gate = fun (th : thread) -> not (List.is_empty (open_gates th))
+
+(** The newest answered gate that still needs a follow-up turn after the
+    running turn ended. *)
+let pending_gate = fun (th : thread) ->
+  List.rev th.gates
+  |> List.find ~fn:(fun g -> String.equal g.status "answered" && g.resume_pending)
+
+let find_gate = fun (th : thread) ~gate_id ->
+  List.find th.gates ~fn:(fun g -> String.equal g.gate_id gate_id)
+
+let add_gate = fun (t : t) ~id ~question ~options ~asked_by ~request_id ->
+  let gate_id = new_gate_id () in
+  update t ~id ~fn:(fun th ->
+    {
+      th with
+      gates =
+        th.gates
+        @ [
+            {
+              gate_id;
+              question = Oasis_steps.clip question 8000;
+              options = List.take options ~len:8;
+              answer = "";
+              asked_by;
+              request_id;
+              created_ms = now_ms ();
+              answered_ms = 0;
+              status = "open";
+              resume_pending = false;
+            };
+          ];
+    });
+  gate_id
+
+type answer_result =
+  | Gate_answered of gate
+  | Gate_already_answered of gate
+  | Gate_missing
+
+(** First answer wins. [resume_pending] is set when a turn is still running:
+    the answer is also delivered to the live agent's inbox, and the scheduler
+    starts a follow-up turn if the process ends without consuming it. *)
+let answer_gate = fun (t : t) ~id ~gate_id ~answer ->
+  let result = ref Gate_missing in
+  update t ~id ~fn:(fun th ->
+    match find_gate th ~gate_id with
+    | None -> th
+    | Some g when not (String.equal g.status "open") ->
+        result := Gate_already_answered g;
+        th
+    | Some g ->
+        let answered =
+          {
+            g with
+            answer = Oasis_steps.clip answer 8000;
+            answered_ms = now_ms ();
+            status = "answered";
+            resume_pending = has_running_turn th;
+          }
+        in
+        result := Gate_answered answered;
+        {
+          th with
+          gates =
+            List.map th.gates ~fn:(fun x ->
+              if String.equal x.gate_id gate_id then answered else x);
+        });
+  !result
+
+let cancel_gate = fun (t : t) ~id ~gate_id ->
+  let result = ref false in
+  update t ~id ~fn:(fun th ->
+    match find_gate th ~gate_id with
+    | Some g when String.equal g.status "open" ->
+        result := true;
+        {
+          th with
+          gates =
+            List.map th.gates ~fn:(fun x ->
+              if String.equal x.gate_id gate_id then
+                { x with status = "cancelled"; answered_ms = now_ms (); resume_pending = false }
+              else x);
+        }
+    | _ -> th);
+  !result
+
+let clear_gate_resume = fun (t : t) ~id ~gate_id ->
+  update t ~id ~fn:(fun th ->
+    {
+      th with
+      gates =
+        List.map th.gates ~fn:(fun g ->
+          if String.equal g.gate_id gate_id then { g with resume_pending = false } else g);
+    })
+
+(** Queues a follow-up. Returns [Error] when the thread is full or the body
+    is too large; the caller turns that into a 429/400. *)
+let enqueue = fun (t : t) ~id ~prompt ~body ~headers ->
+  let queue_id = new_queue_id () in
+  let result = ref (Error "队列已满（最多 10 条），等当前轮结束后再发") in
+  if String.is_empty body then Error "请求体为空，无法排队"
+  else if String.length body > max_queued_body then
+    Error ("消息太大（上限 " ^ Int.to_string (max_queued_body / 1024) ^ " KB）")
+  else (
+    update t ~id ~fn:(fun th ->
+      if List.length th.queue >= max_queue then th
+      else (
+        result := Ok queue_id;
+        {
+          th with
+          queue =
+            th.queue
+            @ [
+                {
+                  queue_id;
+                  prompt = Oasis_steps.clip prompt 4000;
+                  body;
+                  headers;
+                  created_ms = now_ms ();
+                };
+              ];
+        }));
+    !result)
+
+(** Removes and returns the oldest queued follow-up. *)
+let pop_queue = fun (t : t) ~id ->
+  let out = ref None in
+  update t ~id ~fn:(fun th ->
+    match th.queue with
+    | [] -> th
+    | q :: rest ->
+        out := Some q;
+        { th with queue = rest });
+  !out
+
+let remove_queued = fun (t : t) ~id ~queue_id ->
+  let removed = ref false in
+  update t ~id ~fn:(fun th ->
+    let kept =
+      List.filter th.queue ~fn:(fun q ->
+        if String.equal q.queue_id queue_id then (
+          removed := true;
+          false)
+        else true)
+    in
+    { th with queue = kept });
+  !removed
+
+let queue_len = fun (th : thread) -> List.length th.queue
+
+(** The one status the dashboard, the iOS app and the scheduler share.
+    [waiting_approval] is reserved for a later permission gate. *)
+let state_of = fun (th : thread) ->
+  if has_running_turn th then "running"
+  else if has_open_gate th then "waiting_input"
+  else if Option.is_some (pending_gate th) || not (List.is_empty th.queue) then "queued"
+  else
+    match last_turn th with
+    | Some x -> (
+        match x.status with
+        | "running" -> "running"
+        | "ok" -> "done"
+        | "failed" -> "failed"
+        | "cancelled" -> "cancelled"
+        | "interrupted" -> "interrupted"
+        | "waiting_input" -> "waiting_input"
+        | "waiting_approval" -> "waiting_approval"
+        | _ -> "done")
+    | None -> "idle"
+
+(** The thread an agent is most likely asking from: a running turn first,
+    then its most recent finished turn within an hour. *)
+let find_active_for_agent = fun (t : t) ~agent ~within_ms ->
+  let recent = now_ms () - within_ms in
+  let matches (th : thread) =
+    match last_turn th with
+    | Some x when String.equal x.executor agent ->
+        has_running_turn th || x.finished_ms >= recent || th.updated_ms >= recent
+    | _ -> false
+  in
+  ConcurrentHashMap.values t
+  |> List.filter ~fn:matches
+  |> List.sort ~compare:(fun a b ->
+         let rank (th : thread) = if has_running_turn th then 1 else 0 in
+         match Int.compare (rank b) (rank a) with
+         | Order.EQ -> Int.compare b.updated_ms a.updated_ms
+         | o -> o)
+  |> List.head
+
 (** Earlier turns that carry content, newest kept first when [max_chars]
     runs out; returned oldest first. *)
 let history = fun ?(max_chars = 60000) (th : thread) ->
@@ -235,6 +472,35 @@ let review_json = fun (r : review_comment) ->
 
 let reviews_json = fun (th : thread) -> Json.array (List.map th.reviews ~fn:review_json)
 
+let gate_json = fun (g : gate) ->
+  Json.obj
+    [
+      ("id", Json.string g.gate_id);
+      ("question", Json.string g.question);
+      ("options", Json.array (List.map g.options ~fn:Json.string));
+      ("answer", Json.string g.answer);
+      ("asked_by", Json.string g.asked_by);
+      ("request_id", Json.string g.request_id);
+      ("created_ms", Json.int g.created_ms);
+      ("answered_ms", Json.int g.answered_ms);
+      ("status", Json.string g.status);
+      ("resume_pending", Json.bool g.resume_pending);
+    ]
+
+let gates_json = fun (th : thread) -> Json.array (List.map th.gates ~fn:gate_json)
+
+let queued_json = fun (q : queued_message) ->
+  Json.obj
+    [
+      ("id", Json.string q.queue_id);
+      ("prompt", Json.string q.prompt);
+      ("body", Json.string q.body);
+      ("headers", Json.obj (List.map q.headers ~fn:(fun (k, v) -> (k, Json.string v))));
+      ("created_ms", Json.int q.created_ms);
+    ]
+
+let queue_json = fun (th : thread) -> Json.array (List.map th.queue ~fn:queued_json)
+
 let to_json = fun (th : thread) ->
   Json.obj
     [
@@ -242,6 +508,7 @@ let to_json = fun (th : thread) ->
       ("title", Json.string th.title);
       ("created_ms", Json.int th.created_ms);
       ("updated_ms", Json.int th.updated_ms);
+      ("state", Json.string (state_of th));
       ("turns", Json.array (List.map th.turns ~fn:turn_json));
       ("sessions", Json.obj (List.map th.sessions ~fn:(fun (a, s) -> (a, Json.string s))));
       ("members", Json.array (List.map th.members ~fn:Json.string));
@@ -252,6 +519,8 @@ let to_json = fun (th : thread) ->
       ("branch", Json.string th.branch);
       ("base_ref", Json.string th.base_ref);
       ("reviews", reviews_json th);
+      ("gates", gates_json th);
+      ("queue", queue_json th);
     ]
 
 let summary_json = fun (th : thread) ->
@@ -263,9 +532,13 @@ let summary_json = fun (th : thread) ->
       ("updated_ms", Json.int th.updated_ms);
       ("turns", Json.int (List.length th.turns));
       ("status", Json.string (match last with Some x -> x.status | None -> "running"));
+      ("state", Json.string (state_of th));
       ("executor", Json.string (match last with Some x -> x.executor | None -> ""));
       ("mode", Json.string (match last with Some x -> x.mode | None -> ""));
       ("last_request_id", Json.string (match last with Some x -> x.request_id | None -> ""));
+      ("needs", Json.int (List.length (open_gates th)));
+      ("queued", Json.int (queue_len th));
+      ("gate", match open_gates th with g :: _ -> gate_json g | [] -> Json.null);
     ]
 
 let recent = fun (t : t) ~limit ->
@@ -325,6 +598,44 @@ let of_json = fun (j : Json.t) ->
                 Json.get_field "resolved" r |> Option.and_then ~fn:Json.get_bool
                 |> Option.unwrap_or ~default:false;
             });
+        gates =
+          Json.get_field "gates" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+          |> List.map ~fn:(fun g ->
+            {
+              gate_id = s g "id";
+              question = s g "question";
+              options =
+                Json.get_field "options" g |> Option.and_then ~fn:Json.get_array
+                |> Option.unwrap_or ~default:[] |> List.filter_map ~fn:Json.get_string;
+              answer = s g "answer";
+              asked_by = s g "asked_by";
+              request_id = s g "request_id";
+              created_ms = i g "created_ms";
+              answered_ms = i g "answered_ms";
+              status = (let v = s g "status" in if String.is_empty v then "open" else v);
+              resume_pending =
+                Json.get_field "resume_pending" g |> Option.and_then ~fn:Json.get_bool
+                |> Option.unwrap_or ~default:false;
+            });
+        queue =
+          Json.get_field "queue" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+          |> List.filter_map ~fn:(fun q ->
+            let body = s q "body" in
+            let queue_id = s q "id" in
+            if String.is_empty queue_id || String.is_empty body then None
+            else
+              Some
+                {
+                  queue_id;
+                  prompt = s q "prompt";
+                  body;
+                  headers =
+                    Json.get_field "headers" q |> Option.and_then ~fn:Json.get_object
+                    |> Option.unwrap_or ~default:[]
+                    |> List.filter_map ~fn:(fun (k, v) ->
+                      Json.get_string v |> Option.map ~fn:(fun x -> (k, x)));
+                  created_ms = i q "created_ms";
+                });
       }
 
 let save = fun (t : t) ~path ->

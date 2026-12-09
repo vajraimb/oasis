@@ -626,14 +626,67 @@ let mcp_tool_ask_user = fun (state : state) (params : Json.t) ->
   | (None, _) -> Error "missing required parameter: from_agent"
   | (_, None) -> Error "missing required parameter: question"
   | (Some from_agent, Some question) ->
-      (* answer channel: the user replies via /api/inbox/reply which delivers
-         back to the asking agent's inbox *)
-      match Oasis_inbox.deliver state.inbox ~from:from_agent ~to_agent:"user" ~text:question with
-      | Error e -> Error e
-      | Ok _ ->
-      Ok
-        ("question delivered to the user (asked by " ^ from_agent
-        ^ "). The answer will arrive in your inbox: check oasis_check_inbox with agent=" ^ from_agent ^ ".")
+      let options =
+        Json.get_field "options" params |> Option.and_then ~fn:Json.get_array
+        |> Option.unwrap_or ~default:[]
+        |> List.filter_map ~fn:Json.get_string
+        |> List.map ~fn:String.trim
+        |> List.filter ~fn:(fun s -> not (String.is_empty s))
+        |> List.take ~len:8
+      in
+      let request_id =
+        mcp_get_str params "request_id" |> Option.unwrap_or ~default:""
+      in
+      let thread =
+        match mcp_get_str params "thread" with
+        | Some id when not (String.is_empty id) -> Some id
+        | _ ->
+            Oasis_thread.find_active_for_agent state.threads ~agent:from_agent
+              ~within_ms:3_600_000
+            |> Option.map ~fn:(fun th -> th.Oasis_thread.id)
+      in
+      (match thread with
+      | None ->
+          (* No thread to resume: still deliver the question, but say plainly
+             that it is an inbox message rather than a durable gate. *)
+          (match
+             Oasis_inbox.deliver state.inbox ~from:from_agent ~to_agent:"user"
+               ~text:question
+           with
+          | Error e -> Error e
+          | Ok _ ->
+              Ok
+                ("question delivered to the user (asked by " ^ from_agent
+                ^ "), but no active thread was found, so it is a plain inbox message and cannot resume a turn. Pass thread=<id> to open a durable gate. The answer will arrive in your inbox: check oasis_check_inbox with agent="
+                ^ from_agent ^ "."))
+      | Some thread_id -> (
+          match Oasis_thread.get state.threads thread_id with
+          | None -> Error ("unknown thread: " ^ thread_id)
+          | Some _ ->
+              let gate_id =
+                Oasis_thread.add_gate state.threads ~id:thread_id ~question
+                  ~options ~asked_by:from_agent ~request_id
+              in
+              Oasis_thread.save state.threads ~path:(threads_file state);
+              (match Oasis_thread.get state.threads thread_id with
+              | Some th -> (
+                  match Oasis_thread.find_gate th ~gate_id with
+                  | Some g ->
+                      broadcast_event state ~type_:"needs_input"
+                        ~request_id
+                        ~data:
+                          (Json.obj
+                            [
+                              ("thread", Json.string thread_id);
+                              ("gate", Oasis_thread.gate_json g);
+                              ("agent", Json.string from_agent);
+                            ])
+                  | None -> ())
+              | None -> ());
+              Ok
+                ("gate " ^ gate_id ^ " opened on thread " ^ thread_id
+                ^ " (asked by " ^ from_agent
+                ^ "). The user answers in the dashboard or the iOS app. If your process is still running, the answer also arrives in your inbox; otherwise Oasis resumes this thread with the same agent and session. End this turn unless you can continue without the answer.")))
 let mcp_tool_status = fun (state : state) ->
   let config = Sync.Atomic.get state.config in
   let lines =
