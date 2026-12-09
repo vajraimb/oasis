@@ -40,6 +40,8 @@ type task = {
   turn: int;
   workspace: string;  (** Oasis-assigned workspace id; "" = agent ran in its configured dir *)
   workdir: string;
+  quota_until_ms: int;  (** quota reset time reported by the agent CLI; 0 = none *)
+  quota_known: bool;  (** the CLI printed a parseable reset time *)
 }
 
 type t = (string, task) ConcurrentHashMap.t
@@ -51,6 +53,8 @@ let now_ms = Oasis_signals.now_ms
 let str = Oasis_steps.str
 
 let int_field = Oasis_steps.int_field
+
+let bool_field = Oasis_steps.bool_field
 
 let empty_task = fun id ->
   let t = now_ms () in
@@ -82,6 +86,8 @@ let empty_task = fun id ->
     turn = 0;
     workspace = "";
     workdir = "";
+    quota_until_ms = 0;
+    quota_known = false;
   }
 
 (** One-line task title: the prompt with whitespace collapsed. *)
@@ -438,10 +444,14 @@ let apply_event = fun (t : task) ~type_ (data : Json.t) ->
         | Some a when String.is_empty t.answer -> Oasis_steps.clip a 60000
         | _ -> t.answer
       in
+      let quota_until_ms = int_field data "quota_until_ms" |> Option.unwrap_or ~default:0 in
+      let quota_known = bool_field data "quota_known" in
       push
         {
           t with
           answer;
+          quota_until_ms;
+          quota_known;
           status =
             (if ok then "ok"
              else if Json.get_field "cancelled" data |> Option.and_then ~fn:Json.get_bool |> Option.unwrap_or ~default:false then "cancelled"
@@ -534,6 +544,8 @@ let summary_json = fun (t : task) ->
       ("turn", Json.int t.turn);
       ("workspace", Json.string t.workspace);
       ("workdir", Json.string t.workdir);
+      ("quota_until_ms", Json.int t.quota_until_ms);
+      ("quota_known", Json.bool t.quota_known);
     ]
 
 let detail_json = fun (t : task) ->

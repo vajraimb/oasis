@@ -291,6 +291,32 @@ agent 回答文字。路由说明与切换说明在服务端生成人话（"交�
   上一轮还在执行时，续接消息会排队，等这一轮结束后按顺序执行（§2.6.6）
 - 限制：MCP 的 agent 任务仍不支持 thread（`oasis_ask_user` 支持显式 thread 或按 agent 推断）；任务流的执行过程不落盘，历史对话只能看问答
 
+#### 2.6.2a Agent 适配能力与配额续跑
+
+每个本地 agent 有一个 adapter。默认按 `command` 的 basename 推断，包装脚本可以用
+`[[agents]] adapter = "claude"` 覆盖。能力表是结构化的，`GET /api/agents` 的 `adapter.capabilities`
+返回：
+
+- `structured_events`：stdout 是否是已知的 JSON 事件流
+- `resume`：能否用会话 id 续接
+- `permissions`：CLI 是否自带权限/审批开关
+- `model_select`：能否在启动参数里指定模型
+- `usage`：输出里是否带 token/耗时
+- `quota_reset`：是否能从输出里识别订阅额度与重置时间
+- `hooks`：是否支持生命周期 hook
+
+配额识别只对 `quota_reset = true` 的 adapter 生效（claude、cursor-agent、gemini、codex），并且只认
+`usage limit` / `quota exceeded` / `limit reached` 这类明确的额度文本。静默超时、普通 429、Spark 上的
+zcode / dsh / grok 断连都不算配额。
+
+- 识别到重置时间时：agent 进入 `parked_until_ms`（持久化到 `parked.json`），本轮以失败结束，
+  对话的最后一轮记下 `quota_until_ms` / `quota_known`；调度器每秒扫描，到点后在**同一对话、同一
+  worktree、同一 CLI 会话**里自动续跑（没有会话 id 时带 transcript）
+- 识别不到重置时间时：只停牌 30 分钟，不自动续跑；可以手动恢复
+- 配额错误不计入熔断和延迟 EMA，并清零连续失败计数；`/api/agents` 的 `quota_parked` 和
+  `parked_until_ms` 显示停牌状态
+- `POST /api/agents/unpark {"agent": "claude_code"}` 提前解除停牌，并让该 agent 的待续跑对话立即开始
+
 #### 2.6.3 任务工作目录（workspace）
 
 没有配置 `workdir` 的 agent 不在网关目录里执行，而在任务自己的目录 `<workspace_dir>/<id>` 里执行

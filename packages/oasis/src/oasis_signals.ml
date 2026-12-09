@@ -282,6 +282,7 @@ let record_quota = fun (s : signals) ~error ~until_ms ->
     parked_until_ms = max s.parked_until_ms until_ms;
     last_error = Some (redact_secrets error);
     auth_invalid = false;
+    consecutive_failures = 0;
   }
 
 (** The request itself was rejected (4xx): no breaker impact; 401/403 flag

@@ -78,11 +78,15 @@ let route_agents = fun ?only (state : state) (config : Oasis_config.t) (category
         | _ -> false
       in
       let concurrency_ok = s.Oasis_signals.in_flight < max 1 a.Oasis_agent.concurrency_limit in
+      let parked = Oasis_signals.is_parked s now in
       if not model_ok then (
         rejects := { Oasis_router.account = a.Oasis_agent.name; reason = "model_not_served" } :: !rejects;
         None
       ) else if breaker_open then (
         rejects := { Oasis_router.account = a.Oasis_agent.name; reason = "circuit_open" } :: !rejects;
+        None
+      ) else if parked then (
+        rejects := { Oasis_router.account = a.Oasis_agent.name; reason = "quota_parked" } :: !rejects;
         None
       ) else if not concurrency_ok then (
         rejects := { Oasis_router.account = a.Oasis_agent.name; reason = "concurrency_limit" } :: !rejects;
@@ -128,6 +132,37 @@ let route_agents = fun ?only (state : state) (config : Oasis_config.t) (category
 
 let find_agent = fun (config : Oasis_config.t) name ->
   List.find config.Oasis_config.agents ~fn:(fun a -> String.equal a.Oasis_agent.name name)
+
+(** Reads a quota/reset notice out of an agent failure, using the adapter
+    that CLI declares. A silent timeout or a plain 429 is not quota. *)
+let quota_of_reason = fun (config : Oasis_config.t) ~agent_name ~reason ->
+  match find_agent config agent_name with
+  | None -> None
+  | Some a ->
+      let adapter = Oasis_agent.adapter_of a in
+      adapter.Oasis_adapter.quota_of_text
+        ~now_ms:(Oasis_signals.now_ms ())
+        ~tz_offset_min:(Oasis_adapter.local_tz_offset_min ())
+        reason
+
+(** Parks a quota-limited agent until its reset time and persists the park,
+    so a gateway restart does not put it back in the pool. Quota is not a
+    health failure: it must not trip the breaker or move the latency EMA. *)
+let record_agent_quota = fun (state : state) ~agent_name ~reason ~(quota : Oasis_adapter.quota) ->
+  let _ =
+    Oasis_signals.update state.signals agent_name ~fn:(fun s ->
+      Oasis_signals.record_quota s ~error:reason ~until_ms:quota.Oasis_adapter.until_ms)
+  in
+  Oasis_signals.save_parked state.signals ~path:(parked_file state)
+
+let quota_fields = fun (quota : Oasis_adapter.quota option) ->
+  match quota with
+  | Some q ->
+      [
+        ("quota_until_ms", Json.int q.Oasis_adapter.until_ms);
+        ("quota_known", Json.bool q.Oasis_adapter.known_reset);
+      ]
+  | None -> []
 
 type Message.t +=
   | Agent_call_result of (string, string) result
@@ -428,6 +463,7 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
            the client or the next agent sees. [raw] is every line, including
            JSON that parsed as bookkeeping. *)
         let pending = ref "" in
+        let last_quota = ref None in
         let pending_steps = ref [] in
         let raw = ref "" in
         let closed = ref false in
@@ -502,9 +538,22 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
         let finish_fail reason =
           discard_pending ();
           let latency_ms = Time.Duration.to_millis (Time.Instant.elapsed !t0) in
+          let quota = quota_of_reason config ~agent_name:!current ~reason in
+          last_quota := quota;
           let _ =
-            Oasis_signals.update state.signals !current ~fn:(fun s ->
-              Oasis_signals.record_failure s ~error:reason (Oasis_signals.now_ms ()))
+            match quota with
+            | Some q ->
+                let _ =
+                  Oasis_signals.update state.signals !current ~fn:(fun s ->
+                    Oasis_signals.record_quota s ~error:reason ~until_ms:q.Oasis_adapter.until_ms)
+                in
+                Oasis_signals.save_parked state.signals ~path:(parked_file state)
+            | None ->
+                let _ =
+                  Oasis_signals.update state.signals !current ~fn:(fun s ->
+                    Oasis_signals.record_failure s ~error:reason (Oasis_signals.now_ms ()))
+                in
+                ()
           in
           released := true;
           attempts :=
@@ -521,7 +570,34 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
                   ("error", Json.string reason);
                   ("latency_ms", Json.int latency_ms);
                 ]);
-          if start_agent () then (
+          let known = match quota with Some q -> q.Oasis_adapter.known_reset | None -> false in
+          if known then (
+            (* A subscription limit with a reset time: stop here and let the
+               thread scheduler resume this same agent and CLI session when
+               the window reopens. Failing over now would lose that session. *)
+            let decision' =
+              { decision with Oasis_router.attempts = List.rev !attempts }
+            in
+            record_decision state decision';
+            broadcast_event
+              state
+              ~type_:"task_done"
+              ~request_id
+              ~data:
+                (Json.obj
+                  ([
+                     ("chosen", Json.string "none");
+                     ("attempts", Json.int (List.length !attempts));
+                     ("ok", Json.bool false);
+                     ("error", Json.string reason);
+                     ("answer", Json.string !sent);
+                   ]
+                  @ quota_fields quota));
+            write_client "data: [DONE]\n\n";
+            closed := true;
+            send (self ()) (Conductor_done (Ok ()));
+            false
+          ) else if start_agent () then (
             (* continue streaming from the next agent: reset the finished
                flag and keep the loop running *)
             released := false;
@@ -538,13 +614,14 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
               ~request_id
               ~data:
                 (Json.obj
-                  [
-                    ("chosen", Json.string "none");
-                    ("attempts", Json.int (List.length !attempts));
-                    ("ok", Json.bool false);
-                    ("error", Json.string ("所有 agent 都失败了，最后一个：" ^ reason));
-                    ("answer", Json.string !sent);
-                  ]);
+                  ([
+                     ("chosen", Json.string "none");
+                     ("attempts", Json.int (List.length !attempts));
+                     ("ok", Json.bool false);
+                     ("error", Json.string ("所有 agent 都失败了，最后一个：" ^ reason));
+                     ("answer", Json.string !sent);
+                   ]
+                  @ quota_fields !last_quota));
             write_client "data: [DONE]\n\n";
             closed := true;
             send (self ()) (Conductor_done (Ok ()));
@@ -714,14 +791,18 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
         release_slot ();
         Ok ())
     ) else
+      let last_quota = ref None in
       let rec try_agents acc = function
         | [] ->
             let decision' = { decision with Oasis_router.attempts = List.rev acc } in
             record_decision state decision';
             let last_err = match acc with a :: _ -> a.Oasis_router.error |> Option.unwrap_or ~default:"" | [] -> "" in
+            let quota = !last_quota in
             emit_task_done
               ~error:(if String.is_empty last_err then "所有 agent 都失败了" else "所有 agent 都失败了，最后一个：" ^ last_err)
               ~answer:last_err
+              ?quota_until_ms:(match quota with Some q -> Some q.Oasis_adapter.until_ms | None -> None)
+              ?quota_known:(match quota with Some q -> Some q.Oasis_adapter.known_reset | None -> None)
               state ~request_id ~chosen:None ~attempts:(List.length acc) ~ok:false;
             Trail.json
               ~status:Net.Http.Status.BadGateway
@@ -801,13 +882,39 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
                         ctx
                         (Json.obj [ ("error", Json.string err); ("message", Json.string (cancel_text reason)) ])
                   | Error err ->
-                      let _ =
-                        Oasis_signals.update state.signals nm ~fn:(fun s ->
-                          Oasis_signals.record_failure s ~error:err (Oasis_signals.now_ms ()))
+                      let quota = quota_of_reason config ~agent_name:nm ~reason:err in
+                      last_quota := quota;
+                      (match quota with
+                       | Some q -> record_agent_quota state ~agent_name:nm ~reason:err ~quota:q
+                       | None ->
+                           let _ =
+                             Oasis_signals.update state.signals nm ~fn:(fun s ->
+                               Oasis_signals.record_failure s ~error:err (Oasis_signals.now_ms ()))
+                           in
+                           ());
+                      let attempt =
+                        { Oasis_router.account = nm; model = nm; status = None; error = Some err; latency_ms; cost_nano = 0 }
                       in
-                      try_agents
-                        ({ Oasis_router.account = nm; model = nm; status = None; error = Some err; latency_ms; cost_nano = 0 } :: acc)
-                        rest
+                      if (match quota with Some q -> q.Oasis_adapter.known_reset | None -> false) then (
+                        let attempts = List.rev (attempt :: acc) in
+                        let decision' = { decision with Oasis_router.attempts = attempts } in
+                        record_decision state decision';
+                        emit_task_done ~error:err ~answer:"" state ~request_id
+                          ~chosen:None ~attempts:(List.length attempts) ~ok:false
+                          ~quota_until_ms:(Option.unwrap_or (Option.map ~fn:(fun q -> q.Oasis_adapter.until_ms) quota) ~default:0)
+                          ~quota_known:true;
+                        Trail.json
+                          ~status:Net.Http.Status.BadGateway
+                          ctx
+                          (Json.obj
+                            [
+                              ("error", Json.string "agent_quota_exhausted");
+                              ("message", Json.string err);
+                              ("quota_until_ms", Json.int (Option.unwrap_or (Option.map ~fn:(fun q -> q.Oasis_adapter.until_ms) quota) ~default:0));
+                              ("decision", Oasis_router.decision_json decision');
+                            ])
+                      ) else
+                        try_agents (attempt :: acc) rest
                 )
           )
       in

@@ -31,6 +31,9 @@ let status_json = fun (s : agent_status) ->
       );
       ("active", Json.bool s.active);
       ("projects", Json.array (List.map s.projects ~fn:(fun p -> Json.string p)));
+      ( "adapter",
+        Oasis_adapter.adapter_json
+          (Oasis_adapter.for_command ~override:"" ~resume_args:[] s.command) );
     ]
 
 (** Absolute path of [cmd]: PATH first, then the usual per-user install

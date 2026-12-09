@@ -140,6 +140,7 @@ let build_trail = fun (state : state) ->
               (Json.obj [ ("error", Json.string "use POST /api/reload") ]));
           Trail.get "/api/inbox" (handle_list_inbox state);
           Trail.get "/api/agents" (handle_list_agents state);
+          Trail.post "/api/agents/unpark" (handle_unpark_agent state);
           Trail.get "/api/activity" (handle_list_activity state);
           Trail.get "/api/activity/session" (handle_activity_session state);
           Trail.get "/api/requests" (handle_list_requests state);

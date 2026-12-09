@@ -15,6 +15,7 @@ module Signals = Oasis.Signals
 module Session = Oasis.Session
 module Anthropic = Oasis.Anthropic
 module Agent = Oasis.Agent
+module Adapter = Oasis.Adapter
 module Proc = Oasis.Proc
 module Mcp = Oasis.Mcp
 module Inbox = Oasis.Inbox
@@ -1646,7 +1647,7 @@ let test_gateway_cross_protocol_seamless_handoff = fun _ctx ->
 
 (* ---------- agent adapters ---------- *)
 
-let mk_agent = fun ?(tier = 4) ?(command = "/bin/sh") ?(args = [ "{prompt}" ]) ?(strengths = [ "coding" ]) ?(timeout_s = 10) ?(concurrency = 2) ?(models = []) ?(home = "") name ->
+let mk_agent = fun ?(tier = 4) ?(command = "/bin/sh") ?(args = [ "{prompt}" ]) ?(strengths = [ "coding" ]) ?(timeout_s = 10) ?(concurrency = 2) ?(models = []) ?(home = "") ?(adapter = "") name ->
   {
     Agent.name;
     command;
@@ -1667,9 +1668,128 @@ let mk_agent = fun ?(tier = 4) ?(command = "/bin/sh") ?(args = [ "{prompt}" ]) ?
     allowed_workdirs = [];
     env_passthrough = [];
     resume_args = [];
+    adapter;
   }
 
 let fix = fun name -> Agent.absolute ("./packages/oasis/tests/fixtures/" ^ name)
+
+let test_adapter_capabilities = fun _ctx ->
+  let claude = Adapter.for_command ~override:"" ~resume_args:[] "claude" in
+  let cc = claude.Adapter.capabilities in
+  Test.assert_equal ~expected:true ~actual:cc.Adapter.structured_events;
+  Test.assert_equal ~expected:true ~actual:cc.Adapter.resume;
+  Test.assert_equal ~expected:true ~actual:cc.Adapter.quota_reset;
+  Test.assert_equal ~expected:true ~actual:cc.Adapter.usage;
+  Test.assert_equal ~expected:true ~actual:cc.Adapter.hooks;
+  let codex = Adapter.for_command ~override:"" ~resume_args:[] "/Applications/ChatGPT.app/Contents/Resources/codex" in
+  Test.assert_equal ~expected:true ~actual:codex.Adapter.capabilities.Adapter.quota_reset;
+  Test.assert_equal ~expected:true ~actual:codex.Adapter.capabilities.Adapter.resume;
+  let zcode = Adapter.for_command ~override:"" ~resume_args:[] "/Users/vajra/.oasis/bin/zcode-oasis" in
+  Test.assert_equal ~expected:"zcode" ~actual:zcode.Adapter.id;
+  Test.assert_equal ~expected:false ~actual:zcode.Adapter.capabilities.Adapter.quota_reset;
+  let wrapped = Adapter.for_command ~override:"claude" ~resume_args:[] "./agent_quota.sh" in
+  Test.assert_equal ~expected:"claude" ~actual:wrapped.Adapter.id;
+  Test.assert_equal ~expected:true ~actual:wrapped.Adapter.capabilities.Adapter.quota_reset;
+  Ok ()
+
+let test_adapter_quota_reset = fun _ctx ->
+  let day = Adapter.day_ms in
+  let now = (Oasis.Signals.days_of_civil ~y:2026 ~m:12 ~d:9 * day) + (12 * Adapter.hour_ms) in
+  let claude = Adapter.for_command ~override:"" ~resume_args:[] "claude" in
+  let codex = Adapter.for_command ~override:"" ~resume_args:[] "codex" in
+  let zcode = Adapter.for_command ~override:"" ~resume_args:[] "zcode" in
+  let get a text = a.Adapter.quota_of_text ~now_ms:now ~tz_offset_min:0 text in
+  let clock = get claude "Claude usage limit reached. Your limit will reset at 3:00 PM." in
+  Test.assert_equal ~expected:true ~actual:(Option.is_some clock);
+  (match clock with
+   | Some q ->
+       Test.assert_equal ~expected:(now + (3 * Adapter.hour_ms)) ~actual:q.Adapter.until_ms;
+       Test.assert_equal ~expected:true ~actual:q.Adapter.known_reset
+   | None -> ());
+  let iso = get codex "You've hit your usage limit. Try again at 2026-12-09T18:30:00Z." in
+  Test.assert_equal ~expected:true ~actual:(Option.is_some iso);
+  (match iso with
+   | Some q ->
+       Test.assert_equal ~expected:(now + (6 * Adapter.hour_ms) + (30 * Adapter.minute_ms)) ~actual:q.Adapter.until_ms;
+       Test.assert_equal ~expected:true ~actual:q.Adapter.known_reset
+   | None -> ());
+  let rel = get claude "usage limit reached; resets in 2 hours" in
+  Test.assert_equal ~expected:true ~actual:(Option.is_some rel);
+  (match rel with
+   | Some q ->
+       Test.assert_equal ~expected:(now + (2 * Adapter.hour_ms)) ~actual:q.Adapter.until_ms;
+       Test.assert_equal ~expected:true ~actual:q.Adapter.known_reset
+   | None -> ());
+  let unknown = get claude "usage limit reached" in
+  Test.assert_equal ~expected:true ~actual:(Option.is_some unknown);
+  (match unknown with
+   | Some q ->
+       Test.assert_equal ~expected:false ~actual:q.Adapter.known_reset;
+       Test.assert_equal ~expected:(now + Adapter.default_park_ms) ~actual:q.Adapter.until_ms
+   | None -> ());
+  Test.assert_equal ~expected:None ~actual:(get claude "agent idle (600s) with no answer");
+  Test.assert_equal ~expected:None ~actual:(get claude "HTTP 429 rate limit exceeded");
+  Test.assert_equal ~expected:None ~actual:(get zcode "quota exceeded");
+  Test.assert_equal
+    ~expected:(Some "which file?")
+    ~actual:
+      (Adapter.question_of_line
+         "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"AskUserQuestion\",\"input\":{\"question\":\"which file?\"}}]}}");
+  Ok ()
+
+let test_thread_quota_resume_claim = fun _ctx ->
+  let t = Oasis.Thread.create () in
+  let now = Oasis.Signals.now_ms () in
+  Oasis.Thread.ensure t ~id:"th-quota" ~title:"quota";
+  Oasis.Thread.append_turn t ~id:"th-quota"
+    {
+      Oasis.Thread.request_id = "r-quota";
+      prompt = "do work";
+      answer = "partial";
+      executor = "claude_code";
+      mode = "agent";
+      status = "failed";
+      finished_ms = now;
+      error = "usage limit";
+      quota_until_ms = now + 1000;
+      quota_known = true;
+    };
+  let th = Oasis.Thread.get t "th-quota" in
+  Test.assert_equal ~expected:false
+    ~actual:
+      (match th with
+       | Some x -> Oasis.Thread.pending_quota_resume x ~now_ms:now
+       | None -> true);
+  Test.assert_equal ~expected:true
+    ~actual:
+      (match th with
+       | Some x -> Oasis.Thread.pending_quota_resume x ~now_ms:(now + 2000)
+       | None -> false);
+  Test.assert_equal ~expected:true
+    ~actual:(Option.is_some (Oasis.Thread.claim_quota_resume t ~id:"th-quota" ~now_ms:(now + 2000)));
+  Test.assert_equal ~expected:true
+    ~actual:(Option.is_none (Oasis.Thread.claim_quota_resume t ~id:"th-quota" ~now_ms:(now + 3000)));
+  Oasis.Thread.ensure t ~id:"th-manual" ~title:"manual";
+  Oasis.Thread.append_turn t ~id:"th-manual"
+    {
+      Oasis.Thread.request_id = "r-manual";
+      prompt = "do work";
+      answer = "";
+      executor = "claude_code";
+      mode = "agent";
+      status = "failed";
+      finished_ms = now;
+      error = "usage limit";
+      quota_until_ms = now + 3_600_000;
+      quota_known = false;
+    };
+  Oasis.Thread.expedite_quota t ~id:"th-manual" ~agent:"claude_code";
+  Test.assert_equal ~expected:true
+    ~actual:
+      (match Oasis.Thread.get t "th-manual" with
+       | Some x -> Oasis.Thread.pending_quota_resume x ~now_ms:now
+       | None -> false);
+  Ok ()
 
 let test_codex_resume_args = fun _ctx ->
   let agent =
@@ -4406,6 +4526,140 @@ let test_gateway_queue_while_running = fun _ctx ->
                       Ok ()
                   | None -> Error "no turns"))))
 
+let test_gateway_agent_quota_parks_and_resumes = fun _ctx ->
+  let agent =
+    {
+      (mk_agent ~command:(fix "agent_quota.sh") ~args:[ "{prompt}" ]
+         ~timeout_s:20 ~adapter:"claude" "agent_quota") with
+      Agent.resume_args = [ "--resume"; "{session}" ];
+    }
+  in
+  let config =
+    mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+      ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      let post text =
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:
+            [
+              ("Content-Type", "application/json");
+              ("X-Oasis-Agent", "agent_quota");
+            ]
+          ~body:(chat_body text)
+      in
+      match post "quota task" with
+      | Error e -> Error e
+      | Ok (status, _) ->
+          Test.assert_equal ~expected:502 ~actual:status;
+          (match latest_thread ~port:gw.port with
+           | Error e -> Error e
+           | Ok th -> (
+               match wait_thread_done ~port:gw.port ~thread:th ~want_turns:1 with
+               | Error e -> Error e
+               | Ok tj ->
+                   let turns = thread_turns tj in
+                   let first = List.get_unchecked turns ~at:0 in
+                   Test.assert_equal ~expected:"failed" ~actual:(json_str first "status");
+                   Test.assert_equal ~expected:true
+                     ~actual:(String.contains (json_str first "error") "usage limit");
+                   Test.assert_equal ~expected:true
+                     ~actual:(json_int first "quota_until_ms" > 0);
+                   (match gw_get ~port:gw.port ~path:"/api/agents" with
+                    | Error e -> Error e
+                    | Ok (_, body) -> (
+                        match Json.from_string body |> Result.to_option with
+                        | None -> Error "agents JSON parse failed"
+                        | Some j -> (
+                            let configured =
+                              Json.get_field "configured" j
+                              |> Option.and_then ~fn:Json.get_array
+                              |> Option.unwrap_or ~default:[]
+                            in
+                            match
+                              List.find configured ~fn:(fun a ->
+                                String.equal (json_str a "name") "agent_quota")
+                            with
+                            | None -> Error "agent_quota not configured"
+                            | Some a ->
+                                let parked =
+                                  Json.get_field "quota_parked" a
+                                  |> Option.and_then ~fn:Json.get_bool
+                                  |> Option.unwrap_or ~default:false
+                                in
+                                Test.assert_equal ~expected:true ~actual:parked;
+                                Test.assert_equal ~expected:true
+                                  ~actual:(json_int a "parked_until_ms" > 0);
+                                Test.assert_equal ~expected:"closed"
+                                  ~actual:(json_str a "breaker");
+                                Test.assert_equal ~expected:0
+                                  ~actual:(json_int a "consecutive_failures");
+                                let caps =
+                                  Json.get_field "adapter" a
+                                  |> Option.and_then ~fn:(fun x -> Json.get_field "capabilities" x)
+                                  |> Option.unwrap_or ~default:(Json.obj [])
+                                in
+                                Test.assert_equal ~expected:true
+                                  ~actual:
+                                    (Json.get_field "quota_reset" caps
+                                     |> Option.and_then ~fn:Json.get_bool
+                                     |> Option.unwrap_or ~default:false);
+                                (match
+                                   wait_thread_done ~port:gw.port ~thread:th
+                                     ~want_turns:2
+                                 with
+                                 | Error e -> Error e
+                                 | Ok tj2 ->
+                                     let turns2 = thread_turns tj2 in
+                                     let last =
+                                       List.get_unchecked turns2
+                                         ~at:(List.length turns2 - 1)
+                                     in
+                                     Test.assert_equal ~expected:"ok"
+                                       ~actual:(json_str last "status");
+                                     Test.assert_equal ~expected:true
+                                       ~actual:
+                                         (String.contains
+                                            (json_str last "prompt") "额度");
+                                     match
+                                       gw_get ~port:gw.port ~path:"/api/agents"
+                                     with
+                                     | Error e -> Error e
+                                     | Ok (_, body2) -> (
+                                         match
+                                           Json.from_string body2
+                                           |> Result.to_option
+                                         with
+                                         | None -> Error "agents JSON parse failed"
+                                         | Some j2 ->
+                                             let configured2 =
+                                               Json.get_field "configured" j2
+                                               |> Option.and_then ~fn:Json.get_array
+                                               |> Option.unwrap_or ~default:[]
+                                             in
+                                             (match
+                                                List.find configured2 ~fn:(fun a ->
+                                                  String.equal
+                                                    (json_str a "name")
+                                                    "agent_quota")
+                                              with
+                                              | None ->
+                                                  Error "agent_quota not configured"
+                                              | Some a ->
+                                                  Test.assert_equal
+                                                    ~expected:false
+                                                    ~actual:
+                                                      (Json.get_field
+                                                         "quota_parked" a
+                                                       |> Option.and_then
+                                                            ~fn:Json.get_bool
+                                                       |> Option.unwrap_or
+                                                            ~default:true);
+                                                  Ok ()))))))))
+      )
+
 let test_gateway_durable_gate_resumes_agent = fun _ctx ->
   let agent =
     {
@@ -5149,6 +5403,9 @@ let test_thread_state_machine = fun _ctx ->
       mode = "agent";
       status;
       finished_ms = 0;
+      error = "";
+      quota_until_ms = 0;
+      quota_known = false;
     }
   in
   Oasis.Thread.ensure t ~id:"th-idle" ~title:"idle";
@@ -5178,7 +5435,18 @@ let test_thread_state_machine = fun _ctx ->
 
 let test_thread_history_oldest_first = fun _ctx ->
   let turn prompt =
-    { Oasis.Thread.request_id = prompt; prompt; answer = "a-" ^ prompt; executor = "x"; mode = "chat"; status = "ok"; finished_ms = 0 }
+    {
+      Oasis.Thread.request_id = prompt;
+      prompt;
+      answer = "a-" ^ prompt;
+      executor = "x";
+      mode = "chat";
+      status = "ok";
+      finished_ms = 0;
+      error = "";
+      quota_until_ms = 0;
+      quota_known = false;
+    }
   in
   let th : Oasis.Thread.thread =
     { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; gates = []; queue = [] }
@@ -5678,7 +5946,18 @@ let test_thread_marks_interrupted_turns = fun _ctx ->
   let t = Oasis.Thread.create () in
   Oasis.Thread.ensure t ~id:"th-1" ~title:"x";
   let turn status request_id =
-    { Oasis.Thread.request_id; prompt = "p"; answer = ""; executor = "claude_code"; mode = "agent"; status; finished_ms = 0 }
+    {
+      Oasis.Thread.request_id;
+      prompt = "p";
+      answer = "";
+      executor = "claude_code";
+      mode = "agent";
+      status;
+      finished_ms = 0;
+      error = "";
+      quota_until_ms = 0;
+      quota_known = false;
+    }
   in
   Oasis.Thread.append_turn t ~id:"th-1" (turn "ok" "r1");
   Oasis.Thread.append_turn t ~id:"th-1" (turn "running" "r2");
@@ -6191,6 +6470,10 @@ let tests =
     case "anthropic: stream event parsing" test_anthropic_stream_events;
     case ~size:Test.Large "gateway: anthropic protocol non-stream + stream" test_gateway_anthropic_non_stream_and_stream;
     case ~size:Test.Large "gateway: cross-protocol seamless handoff" test_gateway_cross_protocol_seamless_handoff;
+    case "adapter: capability matrix" test_adapter_capabilities;
+    case "adapter: quota reset parsing" test_adapter_quota_reset;
+    case "thread: quota resume claimed once" test_thread_quota_resume_claim;
+    case ~size:Test.Large "gateway: agent quota parks and resumes" test_gateway_agent_quota_parks_and_resumes;
     case "agent: args template" test_agent_build_args;
     case "agent: codex resume keeps exec flags" test_codex_resume_args;
     case "agent: deepseek resume follows the profile" test_dsh_resume_args;

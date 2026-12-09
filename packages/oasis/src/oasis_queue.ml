@@ -145,6 +145,79 @@ let resume_gate = fun (state : state) ~thread_id ~gate_id ->
               | _ -> ())
       | _ -> ())
 
+(** Continuation prompt after a subscription quota reset. With a CLI session
+    the agent already has the earlier context, so only the instruction is
+    sent; without one, the transcript is replayed. *)
+let quota_prompt = fun (th : Oasis_thread.thread) (last : Oasis_thread.turn) ~has_session ->
+  let base =
+    "[Oasis] 上一轮因为额度用完中断了。现在额度已经重置，请从停下的地方继续完成原来的任务。"
+    ^ "不要重复已经完成的内容；如果任务已经完成，简要说明结果。\n\n上一轮的错误："
+    ^ Oasis_steps.clip last.Oasis_thread.error 800
+  in
+  if has_session then base
+  else base ^ "\n\n[之前的对话]\n" ^ transcript_of th
+
+(** Starts the same agent, in the same worktree and CLI session, after its
+    quota reset time. The turn is claimed before the request is replayed so
+    a second scheduler tick cannot start it twice. *)
+let resume_quota = fun (state : state) ~thread_id ->
+  let now = Oasis_signals.now_ms () in
+  match Oasis_thread.get state.threads thread_id with
+  | None -> ()
+  | Some th when Oasis_thread.has_running_turn th -> ()
+  | Some th -> (
+      match Oasis_thread.last_turn th with
+      | Some last
+        when String.equal last.Oasis_thread.status "failed"
+             && last.Oasis_thread.quota_known
+             && last.Oasis_thread.quota_until_ms > 0
+             && last.Oasis_thread.quota_until_ms <= now
+             && not (String.is_empty last.Oasis_thread.executor) -> (
+          let agent_name = last.Oasis_thread.executor in
+          let config = Sync.Atomic.get state.config in
+          let parked = Oasis_signals.is_parked (Oasis_signals.get state.signals agent_name) now in
+          if parked then ()
+          else
+            match Oasis_thread.claim_quota_resume state.threads ~id:thread_id ~now_ms:now with
+            | None -> ()
+            | Some claimed ->
+                let agent_ok =
+                  match Oasis_exec_agent.find_agent config agent_name with
+                  | Some a -> a.Oasis_agent.enabled
+                  | None -> false
+                in
+                let session = Oasis_thread.session_of th ~agent:agent_name in
+                let prompt = quota_prompt th claimed ~has_session:(Option.is_some session) in
+                let body =
+                  Json.to_string
+                    (Json.obj
+                       [
+                         ( "messages",
+                           Json.array
+                             [
+                               Json.obj
+                                 [
+                                   ("role", Json.string "user");
+                                   ("content", Json.string prompt);
+                                 ];
+                             ] );
+                         ("stream", Json.bool false);
+                       ])
+                in
+                let headers =
+                  [
+                    ("X-Oasis-Mode", "agent");
+                    ("X-Oasis-Source", "quota-resume");
+                  ]
+                  @ if agent_ok then [ ("X-Oasis-Agent", agent_name) ] else []
+                in
+                with_drain state ~thread_id (fun () ->
+                    match Oasis_thread.get state.threads thread_id with
+                    | Some current when not (Oasis_thread.has_running_turn current) ->
+                        run_chat state ~thread_id ~headers ~body
+                    | _ -> ()))
+      | _ -> ())
+
 let run_next_queued = fun (state : state) ~thread_id ->
   with_drain state ~thread_id (fun () ->
       match Oasis_thread.get state.threads thread_id with
@@ -170,7 +243,9 @@ let drain_thread = fun (state : state) (th : Oasis_thread.thread) ->
         resume_gate state ~thread_id:th.Oasis_thread.id
           ~gate_id:g.Oasis_thread.gate_id
     | None ->
-        if Oasis_thread.queue_len th > 0 then
+        if Oasis_thread.pending_quota_resume th ~now_ms:(Oasis_signals.now_ms ()) then
+          resume_quota state ~thread_id:th.Oasis_thread.id
+        else if Oasis_thread.queue_len th > 0 then
           run_next_queued state ~thread_id:th.Oasis_thread.id
 
 let drain_all = fun (state : state) ->

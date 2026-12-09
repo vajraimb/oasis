@@ -298,6 +298,9 @@ let parse_agent = fun fields ->
           resume_args =
             field fields "resume_args" |> Option.and_then ~fn:str_list
             |> Option.unwrap_or ~default:[];
+          adapter =
+            field fields "adapter" |> Option.and_then ~fn:Toml.get_string
+            |> Option.unwrap_or ~default:"";
         }
 
 let parse_route = fun fields ->
