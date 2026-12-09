@@ -46,6 +46,28 @@ let workspace_mode_to_string = fun mode ->
   | Worktree -> "worktree"
   | Auto -> "auto"
 
+(** Where to send "Needs You" alerts when an agent opens a durable gate.
+    macOS notifications use the built-in [osascript]; ntfy and a generic
+    webhook are optional. The notification only names the thread and the
+    asking agent — never the question text. *)
+type notify = {
+  notify_enabled: bool;
+  notify_macos: bool;
+  notify_ntfy_url: string;
+  notify_ntfy_token_env: string option;
+  notify_webhook_url: string;
+  notify_min_interval_s: int;
+}
+
+let default_notify = {
+  notify_enabled = true;
+  notify_macos = true;
+  notify_ntfy_url = "";
+  notify_ntfy_token_env = None;
+  notify_webhook_url = "";
+  notify_min_interval_s = 30;
+}
+
 type policy = {
   goal: string;
   routes: route list;
@@ -85,6 +107,7 @@ type t = {
   workspace_mode: workspace_mode;  (** dir | worktree | auto; default dir *)
   worktree_root: string;  (** parent directory for per-thread git worktrees *)
   auth_token_env: string option;
+  notify: notify;
   accounts: account list;
   agents: Oasis_agent.agent list;
   kb: Oasis_kb.model_kb list;
@@ -368,6 +391,77 @@ let load = fun path ->
                 |> Option.map ~fn:expand
                 |> Option.unwrap_or ~default:(home () ^ "/worktrees")
               in
+              let notify_fields =
+                field fields "notify" |> Option.and_then ~fn:Toml.get_table
+                |> Option.unwrap_or ~default:[]
+              in
+              let notify_enabled =
+                field notify_fields "enabled" |> Option.and_then ~fn:get_bool_like
+                |> Option.unwrap_or ~default:true
+              in
+              let notify_macos =
+                field notify_fields "macos" |> Option.and_then ~fn:get_bool_like
+                |> Option.unwrap_or ~default:true
+              in
+              let notify_ntfy_url =
+                field notify_fields "ntfy_url" |> Option.and_then ~fn:Toml.get_string
+                |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+              in
+              let notify_ntfy_token_env =
+                field notify_fields "ntfy_token_env"
+                |> Option.and_then ~fn:Toml.get_string
+                |> Option.map ~fn:String.trim
+                |> Option.and_then ~fn:(fun s ->
+                       if String.is_empty s then None else Some s)
+              in
+              let notify_webhook_url =
+                field notify_fields "webhook_url" |> Option.and_then ~fn:Toml.get_string
+                |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+              in
+              let notify_min_interval_s =
+                field notify_fields "min_interval_s" |> Option.and_then ~fn:Toml.get_int
+                |> Option.unwrap_or ~default:30
+              in
+              let valid_http_url = fun s ->
+                String.starts_with ~prefix:"http://" s
+                || String.starts_with ~prefix:"https://" s
+              in
+              let notify_errors =
+                let errs = [] in
+                let errs =
+                  if notify_min_interval_s < 0 then
+                    "notify.min_interval_s must be >= 0" :: errs
+                  else errs
+                in
+                let errs =
+                  if
+                    (not (String.is_empty notify_ntfy_url))
+                    && not (valid_http_url notify_ntfy_url)
+                  then
+                    ("notify.ntfy_url must start with http:// or https://: "
+                    ^ notify_ntfy_url)
+                    :: errs
+                  else errs
+                in
+                if
+                  (not (String.is_empty notify_webhook_url))
+                  && not (valid_http_url notify_webhook_url)
+                then
+                  ("notify.webhook_url must start with http:// or https://: "
+                  ^ notify_webhook_url)
+                  :: errs
+                else errs
+              in
+              let notify =
+                {
+                  notify_enabled;
+                  notify_macos;
+                  notify_ntfy_url;
+                  notify_ntfy_token_env;
+                  notify_webhook_url;
+                  notify_min_interval_s;
+                }
+              in
               let account_parses =
                 field fields "accounts" |> Option.and_then ~fn:Toml.get_array
                 |> Option.unwrap_or ~default:[]
@@ -465,6 +559,7 @@ let load = fun path ->
               in
               let errors =
                 account_errors @ kb_errors @ route_errors @ agent_errors
+                @ notify_errors
                 @ (match workspace_error with Some e -> [ e ] | None -> [])
               in
               if List.is_empty errors then
@@ -477,6 +572,7 @@ let load = fun path ->
                     workspace_mode;
                     worktree_root;
                     auth_token_env;
+                    notify;
                     accounts;
                     agents;
                     kb;

@@ -46,6 +46,7 @@ module Discover = Oasis_discover
 module Activity = Oasis_activity
 module AgentWorker = Oasis_agent_worker
 module Conductor = Oasis_conductor
+module Notify = Oasis_notify
 module Http = Oasis_http
 module Gateway = Oasis_gateway
 module Setup = Oasis_setup

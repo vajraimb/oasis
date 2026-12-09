@@ -78,6 +78,7 @@ let start = fun ~config_path ?(config : Oasis_config.t option) ~port () ->
       Oasis_quality.load state.quality ~path:(quality_file state);
       Oasis_thread.load state.threads ~path:(threads_file state);
       if Oasis_thread.mark_interrupted state.threads > 0 then Oasis_thread.save state.threads ~path:(threads_file state);
+      Oasis_notify.scan_open_gates ~config ~threads:state.threads;
       Oasis_judge.start state;
       Oasis_observe.start ~data_dir:config.Oasis_config.data_dir;
       Oasis_queue.start state;

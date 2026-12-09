@@ -484,6 +484,12 @@ max_fallback = 3
             Test.assert_equal ~expected:8787 ~actual:cfg.Config.server_port;
             Test.assert_equal ~expected:Config.Auto ~actual:cfg.Config.workspace_mode;
             Test.assert_equal ~expected:"./.oasis-test-worktrees" ~actual:cfg.Config.worktree_root;
+            Test.assert_equal ~expected:true ~actual:cfg.Config.notify.Config.notify_enabled;
+            Test.assert_equal ~expected:true ~actual:cfg.Config.notify.Config.notify_macos;
+            Test.assert_equal ~expected:"" ~actual:cfg.Config.notify.Config.notify_ntfy_url;
+            Test.assert_equal ~expected:None ~actual:cfg.Config.notify.Config.notify_ntfy_token_env;
+            Test.assert_equal ~expected:"" ~actual:cfg.Config.notify.Config.notify_webhook_url;
+            Test.assert_equal ~expected:30 ~actual:cfg.Config.notify.Config.notify_min_interval_s;
             Test.assert_equal ~expected:1 ~actual:(List.length cfg.Config.accounts);
             Test.assert_equal ~expected:1 ~actual:(List.length cfg.Config.kb);
             Test.assert_equal
@@ -513,6 +519,83 @@ max_fallback = 3
       )
   )
 
+let test_config_notify = fun _ctx ->
+  let suffix = Int.to_string (Signals.now_ms ()) in
+  let name = "./.oasis-test-config-notify-" ^ suffix ^ ".toml" in
+  let path = Path.from_string name |> Result.unwrap in
+  let source =
+    {|
+[server]
+port = 8788
+
+[notify]
+enabled = false
+macos = false
+ntfy_url = "https://ntfy.sh/oasis-test"
+ntfy_token_env = "NTFY_TOKEN"
+webhook_url = "https://example.com/hook"
+min_interval_s = 5
+|}
+  in
+  match Fs.write source path with
+  | Error e -> Error ("write config failed: " ^ IO.error_message e)
+  | Ok () -> (
+      match Config.load name with
+      | Error e -> Error ("config load failed: " ^ e)
+      | Ok cfg ->
+          let _ = Fs.remove_file path in
+          Test.assert_equal ~expected:false ~actual:cfg.Config.notify.Config.notify_enabled;
+          Test.assert_equal ~expected:false ~actual:cfg.Config.notify.Config.notify_macos;
+          Test.assert_equal ~expected:"https://ntfy.sh/oasis-test" ~actual:cfg.Config.notify.Config.notify_ntfy_url;
+          Test.assert_equal ~expected:(Some "NTFY_TOKEN") ~actual:cfg.Config.notify.Config.notify_ntfy_token_env;
+          Test.assert_equal ~expected:"https://example.com/hook" ~actual:cfg.Config.notify.Config.notify_webhook_url;
+          Test.assert_equal ~expected:5 ~actual:cfg.Config.notify.Config.notify_min_interval_s;
+          let bad_name = "./.oasis-test-config-notify-bad-" ^ suffix ^ ".toml" in
+          let bad_path = Path.from_string bad_name |> Result.unwrap in
+          let bad_source =
+            {|
+[notify]
+webhook_url = "ftp://example.com/hook"
+|}
+          in
+          (
+            match Fs.write bad_source bad_path with
+            | Error e -> Error ("write bad config failed: " ^ IO.error_message e)
+            | Ok () -> (
+                let result = Config.load bad_name in
+                let _ = Fs.remove_file bad_path in
+                match result with
+                | Ok _ -> Error "invalid notify.webhook_url was accepted"
+                | Error e ->
+                    Test.assert_equal ~expected:true
+                      ~actual:(String.contains e "notify.webhook_url");
+                    Ok ())
+          )
+    )
+
+let test_notify_dedup_and_payload = fun _ctx ->
+  let thread_id = "__notify_test_" ^ Int.to_string (Signals.now_ms ()) in
+  Test.assert_equal ~expected:true
+    ~actual:(Oasis.Notify.should_notify ~thread_id ~gate_id:"gt-a" ~min_interval_ms:0);
+  Test.assert_equal ~expected:false
+    ~actual:(Oasis.Notify.should_notify ~thread_id ~gate_id:"gt-a" ~min_interval_ms:0);
+  Test.assert_equal ~expected:true
+    ~actual:(Oasis.Notify.should_notify ~thread_id ~gate_id:"gt-b" ~min_interval_ms:0);
+  let payload =
+    Oasis.Notify.webhook_payload ~thread_id ~gate_id:"gt-b"
+      ~title:"测试对话" ~agent:"claude"
+  in
+  Test.assert_equal ~expected:(Some "needs_you")
+    ~actual:(Json.get_field "type" payload |> Option.and_then ~fn:Json.get_string);
+  Test.assert_equal ~expected:(Some thread_id)
+    ~actual:(Json.get_field "thread" payload |> Option.and_then ~fn:Json.get_string);
+  Test.assert_equal ~expected:(Some "测试对话")
+    ~actual:(Json.get_field "title" payload |> Option.and_then ~fn:Json.get_string);
+  Test.assert_equal ~expected:(Some "claude")
+    ~actual:(Json.get_field "agent" payload |> Option.and_then ~fn:Json.get_string);
+  Test.assert_equal ~expected:None ~actual:(Json.get_field "question" payload);
+  Ok ()
+
 (* ---------- M1: router ---------- *)
 
 let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
@@ -521,6 +604,7 @@ let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
     server_port = 0;
     data_dir = unique_dir "gw";
     auth_token_env = None;
+    notify = { Config.default_notify with notify_enabled = false };
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
@@ -2189,6 +2273,7 @@ let mk_config_agents = fun ~accounts ~kb ~routes ~max_fallback ~agents ->
     server_port = 0;
     data_dir = unique_dir "gw";
     auth_token_env = None;
+    notify = { Config.default_notify with notify_enabled = false };
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
@@ -6731,6 +6816,8 @@ let tests =
     case "kb: fit scoring" test_kb_fit_scoring;
     case "kb: cost estimate and context checks" test_kb_cost_and_context;
     case "config: TOML parse" test_config_toml_parse;
+    case "config: notify defaults and overrides" test_config_notify;
+    case "notify: dedup and webhook payload" test_notify_dedup_and_payload;
     case "config: enabled=false parses as disabled" test_config_enabled_false_parses;
     case ~size:Test.Large "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
     case "thread: legacy workspace_for keeps the CLI session directory" test_thread_workspace_for_legacy;

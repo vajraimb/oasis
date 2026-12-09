@@ -669,8 +669,8 @@ let mcp_tool_ask_user = fun (state : state) (params : Json.t) ->
               in
               Oasis_thread.save state.threads ~path:(threads_file state);
               (match Oasis_thread.get state.threads thread_id with
-              | Some th -> (
-                  match Oasis_thread.find_gate th ~gate_id with
+              | Some th ->
+                  (match Oasis_thread.find_gate th ~gate_id with
                   | Some g ->
                       broadcast_event state ~type_:"needs_input"
                         ~request_id
@@ -681,7 +681,11 @@ let mcp_tool_ask_user = fun (state : state) (params : Json.t) ->
                               ("gate", Oasis_thread.gate_json g);
                               ("agent", Json.string from_agent);
                             ])
-                  | None -> ())
+                  | None -> ());
+                  Oasis_notify.notify_needs_you
+                    ~config:(Sync.Atomic.get state.config)
+                    ~thread_id ~gate_id ~title:th.Oasis_thread.title
+                    ~agent:from_agent ()
               | None -> ());
               Ok
                 ("gate " ^ gate_id ^ " opened on thread " ^ thread_id

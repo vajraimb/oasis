@@ -712,6 +712,24 @@ let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
         ("items", Json.array items);
       ])
 
+(** GET /api/notify: configured channels and the last delivery result.
+    URLs and tokens are deliberately not echoed. *)
+let handle_notify_status = fun (state : state) (ctx : Trail.ctx) ->
+  let config = Sync.Atomic.get state.config in
+  Trail.json ctx (Oasis_notify.status_json ~config)
+
+(** POST /api/notify/test: send one test notification through every
+    configured channel. Delivery is asynchronous; poll GET /api/notify. *)
+let handle_notify_test = fun (state : state) (ctx : Trail.ctx) ->
+  let config = Sync.Atomic.get state.config in
+  Oasis_notify.test ~config;
+  Trail.json ctx
+    (Json.obj
+      [
+        ("ok", Json.bool true);
+        ("notify", Oasis_notify.status_json ~config);
+      ])
+
 (** POST /api/gate/answer {"thread", "gate", "answer"}: first answer wins.
     A live turn gets the answer in its inbox; a finished turn is resumed on
     the same thread, worktree and CLI session. *)
