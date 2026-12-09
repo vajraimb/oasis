@@ -178,6 +178,8 @@ let handle_list_agents = fun (state : state) (ctx : Trail.ctx) ->
   let configured =
     List.map config.Oasis_config.agents ~fn:(fun a ->
       let s = Oasis_signals.get state.signals a.Oasis_agent.name in
+      let now = Oasis_signals.now_ms () in
+      let adapter = Oasis_agent.adapter_of a in
       Json.obj
         [
           ("name", Json.string a.Oasis_agent.name);
@@ -185,6 +187,7 @@ let handle_list_agents = fun (state : state) (ctx : Trail.ctx) ->
           ("enabled", Json.bool a.Oasis_agent.enabled);
           ("tier", Json.int a.Oasis_agent.tier);
           ("strengths", Json.array (List.map a.Oasis_agent.strengths ~fn:Json.string));
+          ("adapter", Oasis_adapter.adapter_json adapter);
           ("latency_ema_ms", Json.int s.Oasis_signals.latency_ema_ms);
           ("in_flight", Json.int s.Oasis_signals.in_flight);
           ("total_requests", Json.int s.Oasis_signals.total_requests);
@@ -197,6 +200,12 @@ let handle_list_agents = fun (state : state) (ctx : Trail.ctx) ->
                | Oasis_signals.Half_open -> "half_open"
                | Oasis_signals.Open_until _ -> "open")
           );
+          (
+            "parked_until_ms",
+            if Oasis_signals.is_parked s now then Json.int s.Oasis_signals.parked_until_ms
+            else Json.null
+          );
+          ("quota_parked", Json.bool (Oasis_signals.is_parked s now));
           ("last_error", match s.Oasis_signals.last_error with Some e -> Json.string e | None -> Json.null);
         ])
   in
@@ -207,6 +216,39 @@ let handle_list_agents = fun (state : state) (ctx : Trail.ctx) ->
         ("agents", Json.array (List.map statuses ~fn:Oasis_discover.status_json));
         ("configured", Json.array configured);
       ])
+
+(** POST /api/agents/unpark {"agent"}: clears a quota park and makes that
+    agent's pending quota continuations eligible now. Used when the user
+    knows the subscription window reopened early. *)
+let handle_unpark_agent = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let agent =
+    Json.get_field "agent" body |> Option.and_then ~fn:Json.get_string
+    |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+  in
+  if String.is_empty agent then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "缺少 agent") ])
+  else
+    let _ =
+      Oasis_signals.update state.signals agent ~fn:(fun s ->
+        { s with Oasis_signals.parked_until_ms = 0 })
+    in
+    Oasis_signals.save_parked state.signals ~path:(parked_file state);
+    ConcurrentHashMap.values state.threads
+    |> List.for_each ~fn:(fun th ->
+           Oasis_thread.expedite_quota state.threads ~id:th.Oasis_thread.id ~agent);
+    Oasis_thread.save state.threads ~path:(threads_file state);
+    broadcast_event state ~type_:"agent_unparked" ~request_id:""
+      ~data:(Json.obj [ ("agent", Json.string agent) ]);
+    Oasis_queue.drain_all state;
+    Trail.json ctx
+      (Json.obj
+        [
+          ("ok", Json.bool true);
+          ("agent", Json.string agent);
+          ("parked_until_ms", Json.null);
+        ])
 
 let handle_list_feed = fun (state : state) (ctx : Trail.ctx) ->
   let limit =

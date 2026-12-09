@@ -597,7 +597,7 @@ function renderPicker() {
     const ags = agtCache.filter(a => a.enabled);
     const cur = localStorage.getItem('oasis_pick') || '';
     box.innerHTML = ags.length
-      ? '<select id="agent-pick" title="指定由哪个 agent 执行">' + ags.map(a => '<option value="' + esc(a.name) + '"' + (a.name === cur ? ' selected' : '') + '>' + esc(a.name) + (agtHealth(a) === 'ok' ? '' : '（异常）') + '</option>').join('') + '</select>'
+      ? '<select id="agent-pick" title="指定由哪个 agent 执行">' + ags.map(a => '<option value="' + esc(a.name) + '"' + (a.name === cur ? ' selected' : '') + '>' + esc(a.name) + (a.quota_parked ? '（额度暂停至 ' + fmtClock(a.parked_until_ms) + '）' : agtHealth(a) === 'ok' ? '' : '（异常）') + '</option>').join('') + '</select>'
       : '<span class="dim">加载 agent…</span>';
     if ($('agent-pick')) $('agent-pick').onchange = e => { localStorage.setItem('oasis_pick', e.target.value); syncSum(); };
   } else if (v === 'committee') {
@@ -1444,6 +1444,7 @@ function renderDetail(scrollEnd) {
         '</div>' +
       turnsHtml +
       (d.route_summary ? '<div class="route routecard' + (S.routeFold ? ' fold' : '') + '"><span class="k tog" id="route-tog" title="' + (S.routeFold ? '展开' : '收起') + '路由说明（g）">' + (S.routeFold ? '▸' : '▾') + ' 路由</span><div class="rs" style="min-width:0">' + esc(d.route_summary) + scoreTable(d.route) + '</div></div>' : '') +
+      (d.quota_until_ms ? '<div class="route" style="border-color:rgba(210,153,34,.4)"><span class="k" style="color:var(--warn)">额度</span><div>' + (d.quota_known ? 'agent 报告额度用完，预计 ' + esc(fmtClock(d.quota_until_ms)) + ' 在同一会话自动续跑' : 'agent 报告额度用完，但没有给出可识别的重置时间；可在诊断页手动解除') + '</div></div>' : '') +
       (d.status === 'failed' && d.error ? '<div class="route" style="border-color:rgba(248,81,73,.4)"><span class="k" style="color:var(--err)">失败</span><div>' + esc(d.error) + '</div></div>' : '') +
     '</div>' +
     '<div class="dtabs"><button class="dtab' + (S.detailTab === 'trace' ? ' on' : '') + '" data-t="trace">执行过程</button>' +
@@ -1698,8 +1699,11 @@ function accHealth(a) {
 function agtHealth(a) {
   if (!a.enabled) return 'off';
   if (a.breaker === 'open') return 'err';
-  if (a.consecutive_failures > 0 || a.breaker === 'half_open') return 'warn';
+  if (a.quota_parked || a.parked_until_ms || a.consecutive_failures > 0 || a.breaker === 'half_open') return 'warn';
   return 'ok';
+}
+function fmtClock(ms) {
+  try { return new Date(ms).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}); } catch (e) { return ''; }
 }
 async function loadResources() {
   try {
@@ -1933,10 +1937,19 @@ function renderAccTable() {
 }
 async function refreshAgentsDiag() {
   const data = await (await fetch('/api/agents')).json();
+  const capBadges = a => {
+    const c = (a.adapter && a.adapter.capabilities) || {};
+    return [c.structured_events ? '事件流' : '', c.resume ? '可续接' : '', c.usage ? '用量' : '', c.quota_reset ? '额度重置' : '']
+      .filter(Boolean).map(x => '<span class="pill">' + esc(x) + '</span>').join(' ');
+  };
+  const parked = (data.configured || []).filter(a => a.quota_parked).map(a =>
+    '<div><span class="mono">' + esc(a.name) + '</span> <span class="pill running">额度暂停至 ' + esc(fmtClock(a.parked_until_ms)) + '</span>' +
+    ' <span class="muted">到点会自动续跑原来的会话</span></div>').join('');
   $('agents-box').innerHTML = (data.agents || []).map(a =>
     '<div><span class="mono">' + esc(a.name) + '</span> ' + (a.installed ? '<span class="pill ok">已装</span>' : '<span class="pill failed">未装</span>') + ' ' +
     (a.logged_in ? '<span class="pill ok">已登录</span>' : '<span class="pill running">未登录</span>') + ' ' + (a.active ? '<span class="pill ok">活跃</span>' : '') +
-    ' <span class="muted">' + esc((a.projects || []).slice(0, 2).join(', ')) + '</span></div>').join('');
+    ' ' + capBadges(a) +
+    ' <span class="muted">' + esc((a.projects || []).slice(0, 2).join(', ')) + '</span></div>').join('') + parked;
 }
 async function refreshActivity() {
   const data = await (await fetch('/api/activity')).json();

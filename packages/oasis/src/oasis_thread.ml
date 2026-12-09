@@ -21,6 +21,9 @@ type turn = {
   mode: string;
   status: string;
   finished_ms: int;
+  error: string;  (** failure text of the last attempt *)
+  quota_until_ms: int;  (** when a quota-limited agent can run again; 0 = none *)
+  quota_known: bool;  (** the CLI printed a reset time we could parse *)
 }
 
 type review_comment = {
@@ -200,6 +203,44 @@ let resolve_reviews = fun (t : t) ~id ~review_ids ->
 
 let has_running_turn = fun (th : thread) ->
   List.any th.turns ~fn:(fun (x : turn) -> String.equal x.status "running")
+
+(** A quota-limited turn whose reset time has passed. The scheduler claims it
+    exactly once before starting the continuation. *)
+let pending_quota_resume = fun (th : thread) ~now_ms ->
+  match List.head (List.rev th.turns) with
+  | Some x ->
+      String.equal x.status "failed"
+      && x.quota_until_ms > 0
+      && x.quota_until_ms <= now_ms
+      && x.quota_known
+      && not (String.is_empty x.executor)
+  | None -> false
+
+let claim_quota_resume = fun (t : t) ~id ~now_ms ->
+  let out = ref None in
+  update t ~id ~fn:(fun th ->
+    match List.rev th.turns with
+    | x :: rest
+      when String.equal x.status "failed"
+           && x.quota_until_ms > 0
+           && x.quota_until_ms <= now_ms
+           && x.quota_known
+           && not (String.is_empty x.executor) ->
+        out := Some { x with quota_until_ms = 0 };
+        { th with turns = List.rev ({ x with quota_until_ms = 0 } :: rest) }
+    | _ -> th);
+  !out
+
+(** Manual unpark: make a pending quota continuation eligible now. *)
+let expedite_quota = fun (t : t) ~id ~agent ->
+  update t ~id ~fn:(fun th ->
+    match List.rev th.turns with
+    | x :: rest
+      when String.equal x.executor agent
+           && String.equal x.status "failed"
+           && x.quota_until_ms > 0 ->
+        { th with turns = List.rev ({ x with quota_until_ms = now_ms (); quota_known = true } :: rest) }
+    | _ -> th)
 
 (** Workspace for the next agent turn. Threads whose agents already ran
     before workspaces existed keep running where their CLI sessions live. *)
@@ -456,6 +497,9 @@ let turn_json = fun (x : turn) ->
       ("mode", Json.string x.mode);
       ("status", Json.string x.status);
       ("finished_ms", Json.int x.finished_ms);
+      ("error", Json.string x.error);
+      ("quota_until_ms", Json.int x.quota_until_ms);
+      ("quota_known", Json.bool x.quota_known);
     ]
 
 let review_json = fun (r : review_comment) ->
@@ -539,6 +583,16 @@ let summary_json = fun (th : thread) ->
       ("needs", Json.int (List.length (open_gates th)));
       ("queued", Json.int (queue_len th));
       ("gate", match open_gates th with g :: _ -> gate_json g | [] -> Json.null);
+      ( "quota",
+        match last with
+        | Some x when x.quota_until_ms > 0 ->
+            Json.obj
+              [
+                ("until_ms", Json.int x.quota_until_ms);
+                ("known", Json.bool x.quota_known);
+                ("agent", Json.string x.executor);
+              ]
+        | _ -> Json.null );
     ]
 
 let recent = fun (t : t) ~limit ->
@@ -571,6 +625,11 @@ let of_json = fun (j : Json.t) ->
               mode = s x "mode";
               status = s x "status";
               finished_ms = i x "finished_ms";
+              error = s x "error";
+              quota_until_ms = i x "quota_until_ms";
+              quota_known =
+                Json.get_field "quota_known" x |> Option.and_then ~fn:Json.get_bool
+                |> Option.unwrap_or ~default:false;
             });
         sessions =
           Json.get_field "sessions" j |> Option.and_then ~fn:Json.get_object |> Option.unwrap_or ~default:[]

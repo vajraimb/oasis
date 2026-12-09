@@ -32,6 +32,7 @@ type agent = {
   allowed_workdirs: string list;
   env_passthrough: string list;
   resume_args: string list;  (** [{session}] placeholder; [] = default for the CLI *)
+  adapter: string;  (** built-in adapter override; "" = infer from [command] *)
 }
 
 type Message.t +=
@@ -66,20 +67,21 @@ let build_args = fun (a : agent) ~model ~prompt ->
 (* ---------- sessions ---------- *)
 
 let command_name = fun (a : agent) ->
-  match List.rev (String.split_on_char '/' a.command) with n :: _ -> n | [] -> a.command
+  if not (String.is_empty (String.trim a.adapter)) then
+    (Oasis_adapter.for_command ~override:a.adapter ~resume_args:[] a.command).Oasis_adapter.id
+  else
+    match List.rev (String.split_on_char '/' a.command) with n :: _ -> n | [] -> a.command
+
+(** The capability/quota adapter for this agent. *)
+let adapter_of = fun (a : agent) ->
+  Oasis_adapter.for_command ~override:a.adapter ~resume_args:a.resume_args a.command
 
 (** How each known CLI resumes a session by id (verified with claude 2.x,
     cursor-agent, gemini, grok; kimi per its help; pie headless `--resume`). *)
-let default_resume_args = fun name ->
-  match name with
-  | "claude" | "cursor-agent" | "gemini" | "grok" | "codebuddy" | "pie" -> [ "--resume"; "{session}" ]
-  | "kimi" -> [ "--session"; "{session}" ]
-  | "zcode.cjs" -> [ "--resume"; "{session}" ]
-  | "dsh" -> [ "--session-id"; "{session}" ]
-  | _ -> []
+let default_resume_args = Oasis_adapter.default_resume_args
 
 let resume_args = fun (a : agent) ->
-  if List.is_empty a.resume_args then default_resume_args (command_name a) else a.resume_args
+  if List.is_empty a.resume_args then (adapter_of a).Oasis_adapter.resume_args else a.resume_args
 
 (** The agent set up to continue [session], or None when its CLI has no
     known way to resume. The resume flags go first: some templates end in
@@ -119,17 +121,7 @@ let with_resume = fun (a : agent) ~session ->
 
 (** The CLI session id a stdout line announces ([session_id] for claude,
     cursor-agent, gemini, pie; [sessionId] for grok). *)
-let session_id_of_line = fun (line : string) ->
-  if not (String.contains line "ession") then None
-  else
-    match Json.from_string line with
-    | Error _ -> None
-    | Ok j -> (
-        let field k = Json.get_field k j |> Option.and_then ~fn:Json.get_string in
-        match field "session_id" with
-        | Some s when not (String.is_empty s) -> Some s
-        | _ -> (match field "sessionId" with Some s when not (String.is_empty s) -> Some s | _ -> None)
-      )
+let session_id_of_line = Oasis_adapter.session_id_of_line
 
 (* ---------- output parsing ---------- *)
 

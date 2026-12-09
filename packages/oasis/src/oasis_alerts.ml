@@ -182,6 +182,23 @@ let agent_alerts = fun (state : state) ~(discovered : Oasis_discover.agent_statu
         ]
       else []
     in
+    let parked =
+      let now = Oasis_signals.now_ms () in
+      if List.is_empty presence && Oasis_signals.is_parked s now then
+        let mins = max 1 ((s.Oasis_signals.parked_until_ms - now) / 60000) in
+        [
+          {
+            severity = "warn";
+            target = name;
+            title = "额度暂停中";
+            detail =
+              "agent 报告额度用完，约 " ^ Int.to_string mins
+              ^ " 分钟后自动续跑原来的会话。";
+            fix = "提前恢复：POST /api/agents/unpark {\"agent\":\"" ^ name ^ "\"}";
+          };
+        ]
+      else []
+    in
     let unconstrained =
       (* No workdir of its own and no allow-list: any absolute, existing
          directory is accepted as an MCP workdir argument (spec §5.2
@@ -204,7 +221,7 @@ let agent_alerts = fun (state : state) ~(discovered : Oasis_discover.agent_statu
         ]
       else []
     in
-    presence @ failing @ unconstrained
+    presence @ failing @ parked @ unconstrained
 
 let collect = fun (state : state) ~(home : string) ->
   let config = Sync.Atomic.get state.config in

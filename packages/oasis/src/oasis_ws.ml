@@ -44,6 +44,9 @@ let track_thread = fun (state : state) ~type_ ~request_id (data : Json.t) ->
           mode = str "mode";
           status = "running";
           finished_ms = 0;
+          error = "";
+          quota_until_ms = 0;
+          quota_known = false;
         };
       save ()
   | "task_done" -> (
@@ -59,6 +62,9 @@ let track_thread = fun (state : state) ~type_ ~request_id (data : Json.t) ->
               mode = t.Oasis_feed.mode;
               status = t.Oasis_feed.status;
               finished_ms = t.Oasis_feed.finished_ms;
+              error = t.Oasis_feed.error;
+              quota_until_ms = t.Oasis_feed.quota_until_ms;
+              quota_known = t.Oasis_feed.quota_known;
             };
           save ())
   | "attempt_started" -> (
@@ -165,7 +171,7 @@ let emit_attempt_finished = fun (state : state) ~(request_id : string) ~(account
            | Some e -> [ ("error", Json.string e) ]
            | None -> [])))
 
-let emit_task_done = fun ?(cancelled = false) ?(error = "") ?(answer = "") (state : state) ~(request_id : string) ~(chosen : string option) ~(attempts : int) ~(ok : bool) ->
+let emit_task_done = fun ?(cancelled = false) ?(error = "") ?(answer = "") ?(quota_until_ms = 0) ?(quota_known = false) (state : state) ~(request_id : string) ~(chosen : string option) ~(attempts : int) ~(ok : bool) ->
   broadcast_event
     state
     ~type_:"task_done"
@@ -179,6 +185,7 @@ let emit_task_done = fun ?(cancelled = false) ?(error = "") ?(answer = "") (stat
          ]
         @ (if cancelled then [ ("cancelled", Json.bool true) ] else [])
         @ (if String.is_empty error then [] else [ ("error", Json.string (Oasis_signals.redact_secrets error)) ])
+        @ (if quota_until_ms > 0 then [ ("quota_until_ms", Json.int quota_until_ms); ("quota_known", Json.bool quota_known) ] else [])
         @ if String.is_empty answer then [] else [ ("answer", Json.string (Oasis_steps.clip answer 60000)) ]))
 
 let redact_step = fun (step : Json.t) ->

@@ -165,11 +165,21 @@ let parse_claude = fun j ->
       let out_tokens =
         Json.get_field "usage" j |> Option.and_then ~fn:(fun u -> int_field u "output_tokens")
       in
+      let err =
+        if bool_field j "is_error" then
+          match str j "result" with
+          | Some r when not (String.is_empty (String.trim r)) -> String.trim r
+          | _ -> ""
+        else ""
+      in
       [
         usage
           ~turns:(int_field j "num_turns" |> Option.unwrap_or ~default:0)
           ~duration_ms:(int_field j "duration_ms" |> Option.unwrap_or ~default:0)
           ~output_tokens:(out_tokens |> Option.unwrap_or ~default:0)
+          ~error:err
+          ~stop:(str j "stop_reason" |> Option.unwrap_or ~default:"")
+          ~subtype:(str j "subtype" |> Option.unwrap_or ~default:"")
           ();
       ]
   | _ -> []
