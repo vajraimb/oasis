@@ -249,6 +249,7 @@ let recorded_workdir = fun (state : state) ~id ->
   let sandbox = Oasis_workspace.dir_of config ~id in
   let explicit d = if String.is_empty d || String.equal d sandbox then None else Some d in
   match Oasis_thread.get state.threads id with
+  | Some th when not (String.is_empty th.Oasis_thread.worktree_path) -> Some th.Oasis_thread.worktree_path
   | Some th -> (
       match explicit th.Oasis_thread.workdir with
       | Some d -> Some d
@@ -284,6 +285,291 @@ let handle_workspace_file = fun (state : state) (ctx : Trail.ctx) ->
       | Error e -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string e) ]))
   | _ -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string "缺少 id 或 path") ])
 
+(** GET /api/workspace/git?thread=: the repository, worktree, branch and
+    baseline commit recorded for a conversation. *)
+let handle_workspace_git = fun (state : state) (ctx : Trail.ctx) ->
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th ->
+      Trail.json ctx
+        (Json.obj
+          [
+            ("thread", Json.string th.Oasis_thread.id);
+            ("source_repo", Json.string th.Oasis_thread.source_repo);
+            ("worktree", Json.string th.Oasis_thread.worktree_path);
+            ("branch", Json.string th.Oasis_thread.branch);
+            ("base_ref", Json.string th.Oasis_thread.base_ref);
+            ("is_git", Json.bool (not (String.is_empty th.Oasis_thread.worktree_path)));
+          ])
+
+(** GET /api/workspace/diff?thread=: unified diff from the recorded base
+    commit, plus porcelain status with untracked files listed separately. *)
+let handle_workspace_diff = fun (state : state) (ctx : Trail.ctx) ->
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th when String.is_empty th.Oasis_thread.worktree_path ->
+      Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "这个对话没有绑定 git worktree") ])
+  | Some th -> (
+      match
+        Oasis_git.diff ~worktree_path:th.Oasis_thread.worktree_path
+          ~base_ref:th.Oasis_thread.base_ref
+      with
+      | Error e -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string e) ])
+      | Ok d ->
+          Trail.json ctx
+            (Json.obj
+              [
+                ("thread", Json.string th.Oasis_thread.id);
+                ("source_repo", Json.string th.Oasis_thread.source_repo);
+                ("worktree", Json.string th.Oasis_thread.worktree_path);
+                ("branch", Json.string th.Oasis_thread.branch);
+                ("base_ref", Json.string th.Oasis_thread.base_ref);
+                ("diff", Json.string d.Oasis_git.diff);
+                ("status", Json.string d.Oasis_git.status);
+                ("untracked", Json.array (List.map d.Oasis_git.untracked ~fn:Json.string));
+                ("truncated", Json.bool d.Oasis_git.truncated);
+              ]))
+
+(** GET /api/thread/review?thread=: line comments stored on the thread. *)
+let handle_list_reviews = fun (state : state) (ctx : Trail.ctx) ->
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th -> Trail.json ctx (Json.obj [ ("thread", Json.string th.Oasis_thread.id); ("reviews", Oasis_thread.reviews_json th) ])
+
+let review_path_ok = fun path ->
+  if String.is_empty path || String.starts_with ~prefix:"/" path then false
+  else
+    let segments = String.split ~by:"/" path in
+    not (List.any segments ~fn:(fun s -> String.is_empty s || String.equal s ".."))
+
+let review_prompt = fun comments ->
+  let lines =
+    List.map comments ~fn:(fun (path, line, side, body) ->
+      "- " ^ path ^ ":" ^ Int.to_string line ^ " (" ^ side ^ "): " ^ body)
+  in
+  "[Oasis] 请按下面的行级评审意见修改当前 worktree。不要自动 commit，不要 push，不要开 PR。"
+  ^ "改完后简要说明改了哪些文件和为什么。\n\n" ^ String.concat "\n" lines
+
+let transcript_of = fun (th : Oasis_thread.thread) ->
+  Oasis_thread.history th ~max_chars:30000
+  |> List.map ~fn:(fun (x : Oasis_thread.turn) ->
+    "user: " ^ x.Oasis_thread.prompt ^ "\nassistant: " ^ x.Oasis_thread.answer)
+  |> String.concat "\n\n"
+
+(** POST /api/thread/review {"thread", "comments": [{path,line,side,body}]}:
+    stores the comments and starts the next turn with the previous agent, in
+    the same worktree and CLI session. Rejected while a turn is running. *)
+let handle_post_review = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let thread_id =
+    Json.get_field "thread" body |> Option.and_then ~fn:Json.get_string
+    |> Option.unwrap_or ~default:""
+  in
+  match Oasis_thread.get state.threads thread_id with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th when Oasis_thread.has_running_turn th ->
+      Trail.json ~status:Net.Http.Status.Conflict ctx
+        (Json.obj [ ("error", Json.string "当前轮还在跑，等它结束再提交评审") ])
+  | Some th when String.is_empty th.Oasis_thread.worktree_path ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string "这个对话没有绑定 git worktree") ])
+  | Some th when not (Oasis_agent.is_dir th.Oasis_thread.worktree_path) ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string ("worktree 不存在：" ^ th.Oasis_thread.worktree_path)) ])
+  | Some th -> (
+      let comments_json =
+        Json.get_field "comments" body |> Option.and_then ~fn:Json.get_array
+        |> Option.unwrap_or ~default:[]
+      in
+      let parsed =
+        List.map comments_json ~fn:(fun j ->
+          let path =
+            Json.get_field "path" j |> Option.and_then ~fn:Json.get_string
+            |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+          in
+          let line =
+            Json.get_field "line" j |> Option.and_then ~fn:Json.get_int
+            |> Option.unwrap_or ~default:0
+          in
+          let side =
+            Json.get_field "side" j |> Option.and_then ~fn:Json.get_string
+            |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:"new"
+          in
+          let body =
+            Json.get_field "body" j |> Option.and_then ~fn:Json.get_string
+            |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+          in
+          if not (review_path_ok path) then Error ("bad path: " ^ path)
+          else if line <= 0 then Error ("bad line: " ^ Int.to_string line)
+          else if not (String.equal side "new" || String.equal side "old") then Error ("bad side: " ^ side)
+          else if String.is_empty body then Error "empty comment body"
+          else Ok (path, line, side, Oasis_steps.clip body 4000))
+      in
+      let errors = List.filter_map parsed ~fn:(function Error e -> Some e | Ok _ -> None) in
+      let comments = List.filter_map parsed ~fn:(function Ok c -> Some c | Error _ -> None) in
+      if not (List.is_empty errors) then
+        Trail.json ~status:Net.Http.Status.BadRequest ctx
+          (Json.obj [ ("error", Json.string (String.concat "; " errors)) ])
+      else if List.is_empty comments then
+        Trail.json ~status:Net.Http.Status.BadRequest ctx
+          (Json.obj [ ("error", Json.string "至少一条行级评论") ])
+      else if List.length comments > 100 then
+        Trail.json ~status:Net.Http.Status.BadRequest ctx
+          (Json.obj [ ("error", Json.string "一次最多 100 条评论") ])
+      else
+        match Oasis_thread.last_turn th with
+        | None -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string "这个对话还没有执行过") ])
+        | Some last when String.is_empty last.Oasis_thread.executor ->
+            Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string "上一轮没有执行者") ])
+        | Some last -> (
+            let config = Sync.Atomic.get state.config in
+            match find_agent config last.Oasis_thread.executor with
+            | None ->
+                Trail.json ~status:Net.Http.Status.BadRequest ctx
+                  (Json.obj [ ("error", Json.string ("找不到上一轮的 agent：" ^ last.Oasis_thread.executor)) ])
+            | Some agent ->
+                Oasis_thread.add_reviews state.threads ~id:thread_id comments;
+                Oasis_thread.save state.threads ~path:(threads_file state);
+                let stored = Oasis_thread.get state.threads thread_id in
+                let reviews_json =
+                  match stored with Some x -> Oasis_thread.reviews_json x | None -> Json.array []
+                in
+                let session = Oasis_thread.session_of th ~agent:last.Oasis_thread.executor in
+                let resumed =
+                  match session with
+                  | Some sid -> Oasis_agent.with_resume agent ~session:sid
+                  | None -> None
+                in
+                let agent =
+                  match resumed with Some a -> a | None -> agent
+                in
+                let prompt =
+                  let base = review_prompt comments in
+                  match resumed with
+                  | Some _ -> base
+                  | None -> base ^ "\n\n[之前的对话]\n" ^ transcript_of th
+                in
+                let agent = { agent with Oasis_agent.workdir = th.Oasis_thread.worktree_path } in
+                let request_id = new_request_id () in
+                let title = Oasis_feed.title_of_text (review_prompt comments) in
+                broadcast_event state ~type_:"task_started" ~request_id
+                  ~data:
+                    (Json.obj
+                      [
+                        ("category", Json.string "coding");
+                        ("goal", Json.string config.Oasis_config.policy.Oasis_config.goal);
+                        ("title", Json.string title);
+                        ("prompt", Json.string (Oasis_steps.clip prompt 8000));
+                        ("thread", Json.string thread_id);
+                        ("turn", Json.int (List.length th.Oasis_thread.turns + 1));
+                        ("source", Json.string "review");
+                        ("mode", Json.string "agent");
+                        ("stream", Json.bool false);
+                      ]);
+                let model =
+                  match List.head agent.Oasis_agent.models with
+                  | Some m -> m
+                  | None -> ""
+                in
+                let _ =
+                  spawn (fun () ->
+                    watch_task state ~request_id ();
+                    let _ =
+                      Oasis_signals.update state.signals agent.Oasis_agent.name
+                        ~fn:Oasis_signals.mark_in_flight
+                    in
+                    emit_attempt_started state ~request_id ~account:agent.Oasis_agent.name;
+                    let t0 = Time.Instant.now () in
+                    let watch_session = session_watch state ~request_id in
+                    let observe =
+                      agent_step_observer state ~request_id
+                        ~agent:agent.Oasis_agent.name
+                        ~command:agent.Oasis_agent.command
+                    in
+                    let on_line line =
+                      watch_session ~agent:agent.Oasis_agent.name line;
+                      observe line
+                    in
+                    let result =
+                      try blocking_agent_call ~on_line ~agent ~model ~prompt
+                      with _ -> Error "agent review turn crashed"
+                    in
+                    let latency_ms = Time.Duration.to_millis (Time.Instant.elapsed t0) in
+                    let _ =
+                      Oasis_signals.update state.signals agent.Oasis_agent.name
+                        ~fn:(fun s -> Oasis_signals.release_in_flight s)
+                    in
+                    (match result with
+                     | Ok text ->
+                         let _ =
+                           Oasis_signals.update state.signals agent.Oasis_agent.name
+                             ~fn:(fun s ->
+                               Oasis_signals.record_success s ~latency_ms
+                                 ~tokens:(String.length text / 4)
+                                 (Oasis_signals.now_ms ()))
+                         in
+                         emit_attempt_finished state ~request_id
+                           ~account:agent.Oasis_agent.name ~status:(Some 200)
+                           ~latency_ms ~error:None;
+                         emit_task_done ~answer:text state ~request_id
+                           ~chosen:(Some agent.Oasis_agent.name) ~attempts:1 ~ok:true
+                     | Error err ->
+                         let _ =
+                           Oasis_signals.update state.signals agent.Oasis_agent.name
+                             ~fn:(fun s ->
+                               Oasis_signals.record_failure s ~error:err
+                                 (Oasis_signals.now_ms ()))
+                         in
+                         emit_attempt_finished state ~request_id
+                           ~account:agent.Oasis_agent.name ~status:None
+                           ~latency_ms ~error:(Some err);
+                         let cancelled =
+                           Option.is_some (cancel_reason_of err)
+                         in
+                         emit_task_done ~cancelled ~error:err state ~request_id
+                           ~chosen:None ~attempts:1 ~ok:false);
+                    unwatch_task state ~request_id;
+                    Ok ())
+                in
+                Trail.json ~status:Net.Http.Status.Accepted ctx
+                  (Json.obj
+                    [
+                      ("ok", Json.bool true);
+                      ("thread", Json.string thread_id);
+                      ("request_id", Json.string request_id);
+                      ("agent", Json.string agent.Oasis_agent.name);
+                      ("worktree", Json.string th.Oasis_thread.worktree_path);
+                      ("branch", Json.string th.Oasis_thread.branch);
+                      ("reviews", reviews_json);
+                    ])))
+
+(** POST /api/thread/review/resolve {"thread", "ids": [...]}: mark comments
+    as handled after a revision. *)
+let handle_resolve_reviews = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let thread_id =
+    Json.get_field "thread" body |> Option.and_then ~fn:Json.get_string
+    |> Option.unwrap_or ~default:""
+  in
+  let ids =
+    Json.get_field "ids" body |> Option.and_then ~fn:Json.get_array
+    |> Option.unwrap_or ~default:[]
+    |> List.filter_map ~fn:Json.get_string
+  in
+  match Oasis_thread.get state.threads thread_id with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some _ ->
+      Oasis_thread.resolve_reviews state.threads ~id:thread_id ~review_ids:ids;
+      Oasis_thread.save state.threads ~path:(threads_file state);
+      let th = Oasis_thread.get state.threads thread_id in
+      Trail.json ctx
+        (Json.obj
+          [
+            ("ok", Json.bool true);
+            ("thread", Json.string thread_id);
+            ("reviews", match th with Some x -> Oasis_thread.reviews_json x | None -> Json.array []);
+          ])
+
 (** POST /api/thread/delete {"id": thread | "task": request id, "files": bool}:
     removes a conversation (or a thread-less task) from the feed and from
     threads.json; running turns are stopped first. With [files] its
@@ -309,12 +595,39 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
       |> List.length
     in
     let ids = List.map tasks ~fn:(fun t -> t.Oasis_feed.id) in
+    let has_worktree =
+      match thread with
+      | Some th -> not (String.is_empty th.Oasis_thread.worktree_path)
+      | None -> false
+    in
+    let worktree_removed = ref false in
+    let branch_kept = ref "" in
+    let worktree_error = ref "" in
+    if files then (
+      match thread with
+      | Some th when not (String.is_empty th.Oasis_thread.worktree_path) -> (
+          match
+            Oasis_git.remove_worktree
+              ~source_repo:th.Oasis_thread.source_repo
+              ~worktree_path:th.Oasis_thread.worktree_path
+              ~branch:th.Oasis_thread.branch
+              ~base_ref:th.Oasis_thread.base_ref
+          with
+          | Ok r ->
+              worktree_removed := r.Oasis_git.removed;
+              branch_kept := r.Oasis_git.branch_kept
+          | Error e -> worktree_error := e)
+      | _ -> ());
     Oasis_feed.remove_where state.feed ~fn:(fun t -> List.any ids ~fn:(String.equal t.Oasis_feed.id));
     if Option.is_some thread then (
       ignore (Oasis_thread.remove state.threads ~id:thread_id);
       Oasis_thread.save state.threads ~path:(threads_file state));
+    (* A worktree is never under the ordinary workspace root. Do not let the
+       ordinary-directory cleanup touch the thread id when a worktree owns it. *)
     let workspaces =
-      (match thread with Some th when not (String.is_empty th.Oasis_thread.workspace) -> [ th.Oasis_thread.workspace ] | _ -> [])
+      (match thread with
+       | Some th when (not has_worktree) && not (String.is_empty th.Oasis_thread.workspace) -> [ th.Oasis_thread.workspace ]
+       | _ -> [])
       @ List.filter_map tasks ~fn:(fun t -> if String.is_empty t.Oasis_feed.workspace then None else Some t.Oasis_feed.workspace)
       |> List.unique ~compare:String.compare
     in
@@ -329,6 +642,16 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
           ("stopped", Json.int stopped);
           ("workspaces_removed", Json.array (List.map removed ~fn:Json.string));
           ("workspaces_kept", Json.array (List.map (if files then [] else workspaces) ~fn:Json.string));
+          ("worktree_removed", Json.bool !worktree_removed);
+          (
+            "worktrees_kept",
+            Json.array
+              (match thread with
+               | Some th when (not files) && not (String.is_empty th.Oasis_thread.worktree_path) ->
+                   [ Json.string th.Oasis_thread.worktree_path ]
+               | _ -> []));
+          ("branches_kept", Json.array (if String.is_empty !branch_kept then [] else [ Json.string !branch_kept ]));
+          ("worktree_error", if String.is_empty !worktree_error then Json.null else Json.string !worktree_error);
         ]))
 
 (** POST /api/feed/cancel {"id"}: stops a running task (kills the agent

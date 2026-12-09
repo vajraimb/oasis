@@ -23,6 +23,7 @@ module Classify = Oasis.Classify
 module Activity = Oasis.Activity
 module Gateway = Oasis.Gateway
 module Setup = Oasis.Setup
+module Git = Oasis.Git
 
 let dir_seq = ref 0
 
@@ -436,6 +437,10 @@ host = "127.0.0.1"
 port = 8787
 data_dir = "./.oasis-test-data"
 
+[workspace]
+mode = "auto"
+worktree_root = "./.oasis-test-worktrees"
+
 [[models]]
 name = "m-a"
 tier = 4
@@ -476,6 +481,8 @@ max_fallback = 3
         | Ok cfg ->
             let _ = Fs.remove_file path in
             Test.assert_equal ~expected:8787 ~actual:cfg.Config.server_port;
+            Test.assert_equal ~expected:Config.Auto ~actual:cfg.Config.workspace_mode;
+            Test.assert_equal ~expected:"./.oasis-test-worktrees" ~actual:cfg.Config.worktree_root;
             Test.assert_equal ~expected:1 ~actual:(List.length cfg.Config.accounts);
             Test.assert_equal ~expected:1 ~actual:(List.length cfg.Config.kb);
             Test.assert_equal
@@ -514,6 +521,8 @@ let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
     data_dir = unique_dir "gw";
     auth_token_env = None;
     workspace_dir = "";
+    workspace_mode = Config.Dir;
+    worktree_root = unique_dir "worktrees";
     accounts;
     agents = [];
     kb;
@@ -2061,6 +2070,8 @@ let mk_config_agents = fun ~accounts ~kb ~routes ~max_fallback ~agents ->
     data_dir = unique_dir "gw";
     auth_token_env = None;
     workspace_dir = "";
+    workspace_mode = Config.Dir;
+    worktree_root = unique_dir "worktrees";
     accounts;
     agents;
     kb;
@@ -2733,6 +2744,7 @@ enabled = true
   match Config.load path with
   | Error e -> Error ("config load failed: " ^ e)
   | Ok cfg ->
+      Test.assert_equal ~expected:Config.Dir ~actual:cfg.Config.workspace_mode;
       let bad = List.find cfg.Config.agents ~fn:(fun a -> String.equal a.Agent.name "bad_agent") in
       let good = List.find cfg.Config.agents ~fn:(fun a -> String.equal a.Agent.name "good_agent") in
       (
@@ -3967,6 +3979,454 @@ let test_gateway_agent_runs_in_task_workspace = fun _ctx ->
                               Test.assert_equal ~expected:404 ~actual:status;
                               Ok ()))))))
 
+let write_text_file = fun path text ->
+  match Path.from_string path with
+  | Error _ -> Error ("bad path: " ^ path)
+  | Ok p -> (
+      match Fs.write text p with
+      | Ok () -> Ok ()
+      | Error e -> Error ("write failed: " ^ IO.error_message e))
+
+let git_ok = fun dir args ->
+  match Git.git ~cwd:dir args with
+  | Ok _ -> Ok ()
+  | Error e -> Error ("git " ^ String.concat " " args ^ ": " ^ e)
+
+let mk_git_repo = fun dir ->
+  match Path.from_string dir with
+  | Error _ -> Error ("bad repo path: " ^ dir)
+  | Ok p -> (
+      match Fs.create_dir_all p with
+      | Error e -> Error ("create repo: " ^ IO.error_message e)
+      | Ok () -> (
+          match Path.from_string (dir ^ "/src") with
+          | Error _ -> Error "bad src path"
+          | Ok src -> (
+              match Fs.create_dir_all src with
+              | Error e -> Error ("create src: " ^ IO.error_message e)
+              | Ok () -> (
+                  match write_text_file (dir ^ "/src/main.ml") "let x = 0\n" with
+                  | Error e -> Error e
+                  | Ok () -> (
+                      match git_ok dir [ "init"; "-q" ] with
+                      | Error e -> Error e
+                      | Ok () -> (
+                          match git_ok dir [ "config"; "user.email"; "test@example.com" ] with
+                          | Error e -> Error e
+                          | Ok () -> (
+                              match git_ok dir [ "config"; "user.name"; "Oasis Test" ] with
+                              | Error e -> Error e
+                              | Ok () -> (
+                                  match git_ok dir [ "add"; "src/main.ml" ] with
+                                  | Error e -> Error e
+                                  | Ok () -> git_ok dir [ "commit"; "-m"; "initial" ]))))))))
+
+let json_str = fun j k ->
+  Json.get_field k j |> Option.and_then ~fn:Json.get_string |> Option.unwrap_or ~default:""
+
+let json_int = fun j k ->
+  Json.get_field k j |> Option.and_then ~fn:Json.get_int |> Option.unwrap_or ~default:0
+
+let thread_turns = fun j ->
+  Json.get_field "turns" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+
+let wait_thread_done = fun ~port ~thread ~want_turns ->
+  let rec loop n =
+    if n <= 0 then Error "thread did not finish"
+    else
+      match gw_get ~port ~path:("/api/thread?id=" ^ thread) with
+      | Error e -> Error e
+      | Ok (status, body) ->
+          if not (status = 200) then Error ("thread HTTP " ^ Int.to_string status)
+          else (
+            match Json.from_string body |> Result.to_option with
+            | None -> Error "thread JSON parse failed"
+            | Some j ->
+                let turns = thread_turns j in
+                let last_status =
+                  match List.head (List.rev turns) with
+                  | Some x -> json_str x "status"
+                  | None -> "running"
+                in
+                if List.length turns >= want_turns && not (String.equal last_status "running") then Ok j
+                else (
+                  Oasis.Proc.pause_ms 100;
+                  loop (n - 1)))
+  in
+  loop 100
+
+let test_gateway_worktree_diff_and_review = fun _ctx ->
+  let repo = unique_dir "git-repo-review" in
+  let root = unique_dir "git-worktrees-review" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      let agent =
+        {
+          (mk_agent ~command:(fix "agent_review.sh") ~args:[ "{prompt}" ] "agent_r") with
+          Agent.resume_args = [ "--resume"; "{session}" ];
+        }
+      in
+      let config =
+        {
+          (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+             ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+          Config.workspace_mode = Config.Auto;
+          worktree_root = root;
+        }
+      in
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw -> (
+          let post headers text =
+            gw_post ~port:gw.port ~path:"/v1/chat/completions"
+              ~headers:(("Content-Type", "application/json") :: headers)
+              ~body:(chat_body text)
+          in
+          match
+            post
+              [ ("X-Oasis-Agent", "agent_r"); ("X-Oasis-Source-Repo", repo) ]
+              "first"
+          with
+          | Error e -> Error e
+          | Ok (status, first) -> (
+              Test.assert_equal ~expected:200 ~actual:status;
+              match latest_thread ~port:gw.port with
+              | Error e -> Error e
+              | Ok th -> (
+                  match gw_get ~port:gw.port ~path:("/api/thread?id=" ^ th) with
+                  | Error e -> Error e
+                  | Ok (status, body) ->
+                      Test.assert_equal ~expected:200 ~actual:status;
+                      (match Json.from_string body |> Result.to_option with
+                       | None -> Error "thread JSON parse failed"
+                       | Some tj ->
+                           let worktree = json_str tj "worktree_path" in
+                           let source = json_str tj "source_repo" in
+                           let branch = json_str tj "branch" in
+                           let base = json_str tj "base_ref" in
+                           Test.assert_equal ~expected:(Oasis.Agent.absolute repo) ~actual:source;
+                           Test.assert_equal ~expected:("oasis/" ^ th) ~actual:branch;
+                           Test.assert_equal ~expected:true
+                             ~actual:(not (String.is_empty worktree));
+                           Test.assert_equal ~expected:true
+                             ~actual:(not (String.is_empty base));
+                           Test.assert_equal ~expected:true
+                             ~actual:(String.contains first ("cwd=" ^ worktree));
+                           match
+                             write_text_file (worktree ^ "/src/main.ml") "let x = 1\n"
+                           with
+                           | Error e -> Error e
+                           | Ok () -> (
+                               match
+                                 gw_get ~port:gw.port
+                                   ~path:("/api/workspace/diff?thread=" ^ th)
+                               with
+                               | Error e -> Error e
+                               | Ok (status, diff_body) ->
+                                   Test.assert_equal ~expected:200 ~actual:status;
+                                   (match Json.from_string diff_body |> Result.to_option with
+                                    | None -> Error "diff JSON parse failed"
+                                    | Some dj ->
+                                        Test.assert_equal ~expected:true
+                                          ~actual:(String.contains (json_str dj "diff") "+let x = 1");
+                                        let review =
+                                          Json.obj
+                                            [
+                                              ("thread", Json.string th);
+                                              ( "comments",
+                                                Json.array
+                                                  [
+                                                    Json.obj
+                                                      [
+                                                        ("path", Json.string "src/main.ml");
+                                                        ("line", Json.int 1);
+                                                        ("side", Json.string "new");
+                                                        ("body", Json.string "这里不要吞掉错误");
+                                                      ];
+                                                  ] );
+                                            ]
+                                        in
+                                        match
+                                          gw_post ~port:gw.port ~path:"/api/thread/review"
+                                            ~headers:[ ("Content-Type", "application/json") ]
+                                            ~body:(Json.to_string review)
+                                        with
+                                        | Error e -> Error e
+                                        | Ok (status, review_body) ->
+                                            Test.assert_equal ~expected:202 ~actual:status;
+                                            (match Json.from_string review_body |> Result.to_option with
+                                             | None -> Error "review JSON parse failed"
+                                             | Some rj ->
+                                                 Test.assert_equal ~expected:"agent_r"
+                                                   ~actual:(json_str rj "agent");
+                                                 Test.assert_equal ~expected:worktree
+                                                   ~actual:(json_str rj "worktree");
+                                                 Test.assert_equal ~expected:true
+                                                   ~actual:(not (String.is_empty (json_str rj "request_id")));
+                                                 match
+                                                   wait_thread_done ~port:gw.port ~thread:th
+                                                     ~want_turns:2
+                                                 with
+                                                 | Error e -> Error e
+                                                 | Ok tj2 ->
+                                                     let turns = thread_turns tj2 in
+                                                     (match List.head (List.rev turns) with
+                                                      | None -> Error "no turns"
+                                                      | Some last ->
+                                                          let prompt = json_str last "prompt" in
+                                                          let answer = json_str last "answer" in
+                                                          Test.assert_equal ~expected:true
+                                                            ~actual:(String.contains prompt "src/main.ml:1");
+                                                          Test.assert_equal ~expected:true
+                                                            ~actual:(String.contains prompt "这里不要吞掉错误");
+                                                          Test.assert_equal ~expected:true
+                                                            ~actual:(String.contains answer "args: --resume sess-42");
+                                                          Test.assert_equal ~expected:true
+                                                            ~actual:(String.contains answer ("cwd=" ^ worktree));
+                                                          match
+                                                            gw_get ~port:gw.port
+                                                              ~path:("/api/thread/review?thread=" ^ th)
+                                                          with
+                                                          | Error e -> Error e
+                                                          | Ok (status, reviews_body) ->
+                                                              Test.assert_equal ~expected:200 ~actual:status;
+                                                              Test.assert_equal ~expected:true
+                                                                ~actual:(String.contains reviews_body "这里不要吞掉错误");
+                                                              Ok ())))))))))
+
+let test_gateway_worktree_requires_repo = fun _ctx ->
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ]
+         ~agents:[ mk_agent ~command:(fix "agent_review.sh") ~args:[ "{prompt}" ] "agent_r" ]
+         ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+      Config.workspace_mode = Config.Worktree;
+      worktree_root = unique_dir "git-worktrees-required";
+    }
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      match
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:
+            [
+              ("Content-Type", "application/json");
+              ("X-Oasis-Agent", "agent_r");
+            ]
+          ~body:(chat_body "needs repo")
+      with
+      | Error e -> Error e
+      | Ok (status, body) ->
+          Test.assert_equal ~expected:400 ~actual:status;
+          Test.assert_equal ~expected:true
+            ~actual:(String.contains body "X-Oasis-Source-Repo");
+          Ok ())
+
+let test_gateway_review_rejects_running_turn = fun _ctx ->
+  let repo = unique_dir "git-repo-running" in
+  let root = unique_dir "git-worktrees-running" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      let config =
+        {
+          (mk_config_agents ~accounts:[ mk_account "acc_api" ]
+             ~agents:[ mk_agent ~command:(fix "agent_slow.sh") ~args:[ "{prompt}" ] "agent_slow" ]
+             ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+          Config.workspace_mode = Config.Auto;
+          worktree_root = root;
+        }
+      in
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw -> (
+          let _ =
+            spawn (fun () ->
+              let _ =
+                gw_post ~port:gw.port ~path:"/v1/chat/completions"
+                  ~headers:
+                    [
+                      ("Content-Type", "application/json");
+                      ("X-Oasis-Agent", "agent_slow");
+                      ("X-Oasis-Source-Repo", repo);
+                      ("X-Oasis-Timeout", "2");
+                    ]
+                  ~body:(chat_body "slow")
+              in
+              Ok ())
+          in
+          let rec wait_running n =
+            if n <= 0 then Error "no running thread"
+            else (
+              match gw_get ~port:gw.port ~path:"/api/threads?limit=1" with
+              | Error e -> Error e
+              | Ok (_, body) -> (
+                  match Json.from_string body |> Result.to_option with
+                  | None -> Error "threads JSON parse failed"
+                  | Some j -> (
+                      match
+                        Json.get_field "threads" j |> Option.and_then ~fn:Json.get_array
+                        |> Option.unwrap_or ~default:[]
+                      with
+                      | [] ->
+                          Oasis.Proc.pause_ms 100;
+                          wait_running (n - 1)
+                      | thj :: _ -> (
+                          let id = json_str thj "id" in
+                          match gw_get ~port:gw.port ~path:("/api/thread?id=" ^ id) with
+                          | Error e -> Error e
+                          | Ok (_, tb) -> (
+                              match Json.from_string tb |> Result.to_option with
+                              | None -> Error "thread JSON parse failed"
+                              | Some tj ->
+                                  let turns = thread_turns tj in
+                                  if
+                                    List.any turns ~fn:(fun x ->
+                                      String.equal (json_str x "status") "running")
+                                  then Ok id
+                                  else (
+                                    Oasis.Proc.pause_ms 100;
+                                    wait_running (n - 1)))))))
+          in
+          match wait_running 50 with
+          | Error e -> Error e
+          | Ok th -> (
+              let review =
+                Json.obj
+                  [
+                    ("thread", Json.string th);
+                    ( "comments",
+                      Json.array
+                        [
+                          Json.obj
+                            [
+                              ("path", Json.string "src/main.ml");
+                              ("line", Json.int 1);
+                              ("side", Json.string "new");
+                              ("body", Json.string "while running");
+                            ];
+                        ] );
+                  ]
+              in
+              match
+                gw_post ~port:gw.port ~path:"/api/thread/review"
+                  ~headers:[ ("Content-Type", "application/json" ) ]
+                  ~body:(Json.to_string review)
+              with
+              | Error e -> Error e
+              | Ok (status, body) ->
+                  Test.assert_equal ~expected:409 ~actual:status;
+                  Test.assert_equal ~expected:true
+                    ~actual:(String.contains body "当前轮还在跑");
+                  match wait_thread_done ~port:gw.port ~thread:th ~want_turns:1 with
+                  | Error e -> Error e
+                  | Ok _ -> Ok ())))
+
+let test_git_worktree_isolation_and_diff = fun _ctx ->
+  let repo = unique_dir "git-repo" in
+  let root = unique_dir "git-worktrees" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-1" with
+      | Error e -> Error e
+      | Ok w1 -> (
+          match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-2" with
+          | Error e -> Error e
+          | Ok w2 -> (
+              match write_text_file (w1.Git.worktree_path ^ "/src/main.ml") "let x = 1\n" with
+              | Error e -> Error e
+              | Ok () -> (
+                  match write_text_file (w2.Git.worktree_path ^ "/src/main.ml") "let x = 2\n" with
+                  | Error e -> Error e
+                  | Ok () -> (
+                      match write_text_file (w1.Git.worktree_path ^ "/notes.txt") "one\n" with
+                      | Error e -> Error e
+                      | Ok () -> (
+                          match
+                            Git.diff ~worktree_path:w1.Git.worktree_path
+                              ~base_ref:w1.Git.base_ref
+                          with
+                          | Error e -> Error e
+                          | Ok d1 -> (
+                              Test.assert_equal ~expected:true
+                                ~actual:(String.contains d1.Git.diff "+let x = 1");
+                              Test.assert_equal ~expected:false
+                                ~actual:(String.contains d1.Git.diff "+let x = 2");
+                              Test.assert_equal ~expected:true
+                                ~actual:(List.any d1.Git.untracked ~fn:(String.equal "notes.txt"));
+                              Test.assert_equal ~expected:true
+                                ~actual:(String.contains d1.Git.status "?? notes.txt");
+                              match
+                                Git.diff ~worktree_path:w2.Git.worktree_path
+                                  ~base_ref:w2.Git.base_ref
+                              with
+                              | Error e -> Error e
+                              | Ok d2 -> (
+                                  Test.assert_equal ~expected:true
+                                    ~actual:(String.contains d2.Git.diff "+let x = 2");
+                                  Test.assert_equal ~expected:false
+                                    ~actual:(String.contains d2.Git.diff "+let x = 1");
+                                  match git_ok w1.Git.worktree_path [ "add"; "-A" ] with
+                                  | Error e -> Error e
+                                  | Ok () -> (
+                                      match
+                                        git_ok w1.Git.worktree_path
+                                          [ "commit"; "-m"; "change one" ]
+                                      with
+                                      | Error e -> Error e
+                                      | Ok () ->
+                                          match
+                                            Git.remove_worktree ~source_repo:repo
+                                              ~worktree_path:w1.Git.worktree_path
+                                              ~branch:w1.Git.branch
+                                              ~base_ref:w1.Git.base_ref
+                                          with
+                                          | Error e -> Error e
+                                          | Ok removed -> (
+                                      Test.assert_equal ~expected:true
+                                        ~actual:removed.Git.removed;
+                                      Test.assert_equal ~expected:"oasis/th-git-1"
+                                        ~actual:removed.Git.branch_kept;
+                                      Test.assert_equal ~expected:false
+                                        ~actual:(Oasis.Agent.is_dir w1.Git.worktree_path);
+                                      match
+                                        Git.git ~cwd:repo
+                                          [ "branch"; "--list"; "oasis/th-git-1" ]
+                                      with
+                                      | Error e -> Error e
+                                      | Ok branches ->
+                                          Test.assert_equal ~expected:true
+                                            ~actual:(String.contains branches "oasis/th-git-1");
+                                          match
+                                            Git.remove_worktree ~source_repo:repo
+                                              ~worktree_path:w2.Git.worktree_path
+                                              ~branch:w2.Git.branch
+                                              ~base_ref:w2.Git.base_ref
+                                          with
+                                          | Error e -> Error e
+                                          | Ok _ -> Ok ()))))))))))
+
+let test_thread_workspace_for_legacy = fun _ctx ->
+  let t = Oasis.Thread.create () in
+  Oasis.Thread.ensure t ~id:"th-old" ~title:"old";
+  Oasis.Thread.set_session t ~id:"th-old" ~agent:"claude_code" ~session:"sess-old";
+  Test.assert_equal ~expected:None
+    ~actual:(Oasis.Thread.workspace_for (Oasis.Thread.get t "th-old") ~id:"th-old");
+  Oasis.Thread.ensure t ~id:"th-new" ~title:"new";
+  Test.assert_equal ~expected:(Some "th-new")
+    ~actual:(Oasis.Thread.workspace_for (Oasis.Thread.get t "th-new") ~id:"th-new");
+  Oasis.Thread.set_workspace t ~id:"th-new" ~workspace:"th-new";
+  Test.assert_equal ~expected:(Some "th-new")
+    ~actual:(Oasis.Thread.workspace_for (Oasis.Thread.get t "th-new") ~id:"th-new");
+  Ok ()
+
+let test_agent_silence_is_six_hundred = fun _ctx ->
+  Test.assert_equal ~expected:600 ~actual:Oasis.Agent.silence_s;
+  Ok ()
+
 let test_upstream_body_max_tokens_passthrough = fun _ctx ->
   let messages = Json.array [] in
   let has_max b = String.contains b "max_tokens" in
@@ -4235,7 +4695,7 @@ let test_thread_history_oldest_first = fun _ctx ->
     { Oasis.Thread.request_id = prompt; prompt; answer = "a-" ^ prompt; executor = "x"; mode = "chat"; status = "ok"; finished_ms = 0 }
   in
   let th : Oasis.Thread.thread =
-    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = "" }
+    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = [] }
   in
   let contents =
     Oasis.Thread.history_messages th
@@ -4986,9 +5446,9 @@ let test_agent_silence_limit = fun _ctx ->
       "codex_cli"
   in
   let grok = mk_agent ~command:"/usr/local/bin/grok" "grok_cli" in
-  Test.assert_equal ~expected:120 ~actual:(Agent.idle_s_of codex);
+  Test.assert_equal ~expected:600 ~actual:(Agent.idle_s_of codex);
   Test.assert_equal ~expected:600 ~actual:(Agent.idle_s_of grok);
-  Test.assert_equal ~expected:"进程还在，但持续没有任何输出，已停止" ~actual:(Feed.error_text "agent idle (120s) with no answer");
+  Test.assert_equal ~expected:"进程还在，但持续没有任何输出，已停止" ~actual:(Feed.error_text "agent idle (600s) with no answer");
   Ok ()
 
 (** A process that never writes is failed and killed, not waited out. *)
@@ -5229,6 +5689,9 @@ let tests =
     case "kb: cost estimate and context checks" test_kb_cost_and_context;
     case "config: TOML parse" test_config_toml_parse;
     case "config: enabled=false parses as disabled" test_config_enabled_false_parses;
+    case "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
+    case "thread: legacy workspace_for keeps the CLI session directory" test_thread_workspace_for_legacy;
+    case "agent: local silence timeout stays 600s" test_agent_silence_is_six_hundred;
     case "router: category order and fallback chain" test_router_category_order_and_fallback;
     case "router: model mismatch rejection" test_router_model_mismatch_rejects;
     case "router: budget and daily limit rejection" test_router_budget_and_daily_rejects;
@@ -5259,7 +5722,7 @@ let tests =
     case ~size:Test.Large "proc: the reaper collects a child its owner abandoned" test_proc_reaper_collects_abandoned_child;
     case ~size:Test.Large "proc: a child past the reap budget is still collected" test_proc_reap_past_budget_is_handed_off;
     case ~size:Test.Large "agent: a finished grok turn is reaped" test_agent_finished_turn_reaps_process;
-    case "agent: silence limit is two minutes, ten for grok" test_agent_silence_limit;
+    case "agent: local silence limit is ten minutes" test_agent_silence_limit;
     case ~size:Test.Large "agent: a silent process fails instead of waiting" test_agent_silent_process_fails;
     case ~size:Test.Large "agent: silence after an answer closes the run" test_agent_idle_after_answer_closes;
     case "classify: prompt content to category" test_classify_prompts;
@@ -5277,6 +5740,9 @@ let tests =
     case "thread: running turns become interrupted on restart" test_thread_marks_interrupted_turns;
     case ~size:Test.Large "gateway: delete a conversation" test_gateway_delete_thread;
     case ~size:Test.Large "gateway: agents run in the conversation's own workspace" test_gateway_agent_runs_in_task_workspace;
+    case ~size:Test.Large "gateway: worktree diff and line review resume the same agent" test_gateway_worktree_diff_and_review;
+    case ~size:Test.Large "gateway: worktree mode requires a source repository" test_gateway_worktree_requires_repo;
+    case ~size:Test.Large "gateway: review is rejected while a turn is running" test_gateway_review_rejects_running_turn;
     case ~size:Test.Large "gateway: thread follow-up resumes the agent session" test_gateway_thread_resumes_agent_session;
     case ~size:Test.Large "gateway: caller deadline cancels account calls without failover" test_gateway_client_deadline_accounts;
     case ~size:Test.Large "gateway: agents run until cancelled" test_gateway_agent_runs_until_cancelled;

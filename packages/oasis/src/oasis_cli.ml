@@ -557,6 +557,8 @@ let run_self_test = fun () ->
                 data_dir = "./.oasis-selftest-data";
                 auth_token_env = None;
                 workspace_dir = "";
+                workspace_mode = Oasis.Config.Dir;
+                worktree_root = "./.oasis-selftest-data/worktrees";
                 agents = [];
                 accounts = [ mk_account "mock_a" mock_a.pool.port; mk_account "mock_b" mock_b.pool.port ];
                 kb;

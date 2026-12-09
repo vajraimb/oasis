@@ -35,6 +35,7 @@ module Quality = Oasis_quality
 module Judge = Oasis_judge
 module Thread = Oasis_thread
 module Workspace = Oasis_workspace
+module Git = Oasis_git
 module Committee = Oasis_committee
 module Mcp = Oasis_mcp
 module Task = Oasis_task
