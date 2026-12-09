@@ -4364,6 +4364,284 @@ let test_gateway_worktree_requires_repo = fun _ctx ->
             ~actual:(String.contains body "X-Oasis-Source-Repo");
           Ok ())
 
+let test_gateway_race_worktrees_and_diffs = fun _ctx ->
+  let repo = unique_dir "git-race-repo" in
+  let root = unique_dir "git-race-worktrees" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      let agents =
+        [
+          mk_agent ~command:(fix "agent_race_a.sh") ~args:[ "{prompt}" ] "race_a";
+          mk_agent ~command:(fix "agent_race_b.sh") ~args:[ "{prompt}" ] "race_b";
+        ]
+      in
+      let config =
+        {
+          (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents
+             ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+          Config.workspace_mode = Config.Auto;
+          worktree_root = root;
+        }
+      in
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw -> (
+          let get_json path =
+            match gw_get ~port:gw.port ~path with
+            | Error e -> Error e
+            | Ok (status, body) ->
+                if not (status = 200) then Error ("HTTP " ^ Int.to_string status)
+                else (
+                  match Json.from_string body |> Result.to_option with
+                  | None -> Error "JSON parse failed"
+                  | Some j -> Ok j)
+          in
+          match
+            gw_post ~port:gw.port ~path:"/v1/chat/completions"
+              ~headers:
+                [
+                  ("Content-Type", "application/json");
+                  ("X-Oasis-Committee", "agent:race_a,agent:race_b");
+                  ("X-Oasis-Race", "1");
+                  ("X-Oasis-Source-Repo", repo);
+                  ("X-Oasis-Timeout", "20");
+                ]
+              ~body:(chat_body "race")
+          with
+          | Error e -> Error e
+          | Ok (status, body) ->
+              Test.assert_equal ~expected:200 ~actual:status;
+              Test.assert_equal ~expected:true ~actual:(String.contains body "Race");
+              (match latest_thread ~port:gw.port with
+               | Error e -> Error e
+               | Ok th -> (
+                   match get_json ("/api/thread?id=" ^ th) with
+                   | Error e -> Error e
+                   | Ok tj ->
+                       let races =
+                         Json.get_field "races" tj |> Option.and_then ~fn:Json.get_array
+                         |> Option.unwrap_or ~default:[]
+                       in
+                       Test.assert_equal ~expected:1 ~actual:(List.length races);
+                       (match races with
+                        | [ race ] ->
+                            let seats =
+                              Json.get_field "seats" race |> Option.and_then ~fn:Json.get_array
+                              |> Option.unwrap_or ~default:[]
+                            in
+                            Test.assert_equal ~expected:2 ~actual:(List.length seats);
+                            let seat0 = List.get_unchecked seats ~at:0 in
+                            let seat1 = List.get_unchecked seats ~at:1 in
+                            let a = json_str seat0 "seat" in
+                            let b = json_str seat1 "seat" in
+                            let ba = json_str seat0 "branch" in
+                            let bb = json_str seat1 "branch" in
+                            let wa = json_str seat0 "worktree" in
+                            let wb = json_str seat1 "worktree" in
+                            let race_id = json_str race "id" in
+                            Test.assert_equal ~expected:(Oasis.Agent.absolute repo)
+                              ~actual:(json_str race "source_repo");
+                            Test.assert_equal ~expected:true ~actual:(not (String.equal ba bb));
+                            Test.assert_equal ~expected:true ~actual:(not (String.equal wa wb));
+                            Test.assert_equal ~expected:true
+                              ~actual:(String.starts_with ~prefix:"oasis/" ba);
+                            Test.assert_equal ~expected:true
+                              ~actual:(String.starts_with ~prefix:"oasis/" bb);
+                            Test.assert_equal ~expected:true
+                              ~actual:(Oasis.Agent.is_dir wa && Oasis.Agent.is_dir wb);
+                            Test.assert_equal ~expected:true
+                              ~actual:(String.is_empty (json_str tj "worktree_path"));
+                            let diff seat =
+                              match
+                                get_json
+                                  ("/api/thread/race/diff?thread=" ^ th ^ "&race=" ^ race_id
+                                  ^ "&seat=" ^ seat)
+                              with
+                              | Error e -> Error e
+                              | Ok dj -> Ok (json_str dj "diff")
+                            in
+                            (match diff a with
+                             | Error e -> Error e
+                             | Ok da ->
+                                 Test.assert_equal ~expected:true
+                                   ~actual:(String.contains da "value = \"a\"");
+                                 Test.assert_equal ~expected:false
+                                   ~actual:(String.contains da "value = \"b\"");
+                                 (match diff b with
+                                  | Error e -> Error e
+                                  | Ok db ->
+                                      Test.assert_equal ~expected:true
+                                        ~actual:(String.contains db "value = \"b\"");
+                                      Test.assert_equal ~expected:false
+                                        ~actual:(String.contains db "value = \"a\"");
+                                      Ok ()))
+                        | _ -> Error "expected one race"))
+          )))
+let test_gateway_race_delete_keeps_branches = fun _ctx ->
+  let repo = unique_dir "git-race-delete-repo" in
+  let root = unique_dir "git-race-delete-worktrees" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      let agents =
+        [
+          mk_agent ~command:(fix "agent_race_a.sh") ~args:[ "{prompt}" ] "race_a";
+          mk_agent ~command:(fix "agent_race_b.sh") ~args:[ "{prompt}" ] "race_b";
+        ]
+      in
+      let config =
+        {
+          (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents
+             ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+          Config.workspace_mode = Config.Auto;
+          worktree_root = root;
+        }
+      in
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw -> (
+          match
+            gw_post ~port:gw.port ~path:"/v1/chat/completions"
+              ~headers:
+                [
+                  ("Content-Type", "application/json");
+                  ("X-Oasis-Committee", "agent:race_a,agent:race_b");
+                  ("X-Oasis-Race", "1");
+                  ("X-Oasis-Source-Repo", repo);
+                  ("X-Oasis-Timeout", "20");
+                ]
+              ~body:(chat_body "race delete")
+          with
+          | Error e -> Error e
+          | Ok (status, _) ->
+              Test.assert_equal ~expected:200 ~actual:status;
+              (match latest_thread ~port:gw.port with
+               | Error e -> Error e
+               | Ok th -> (
+                   match gw_get ~port:gw.port ~path:("/api/thread?id=" ^ th) with
+                   | Error e -> Error e
+                   | Ok (_, body) -> (
+                       match Json.from_string body |> Result.to_option with
+                       | None -> Error "thread JSON parse failed"
+                       | Some tj ->
+                           let races =
+                             Json.get_field "races" tj |> Option.and_then ~fn:Json.get_array
+                             |> Option.unwrap_or ~default:[]
+                           in
+                           Test.assert_equal ~expected:1 ~actual:(List.length races);
+                           let race = List.get_unchecked races ~at:0 in
+                           let seats =
+                             Json.get_field "seats" race |> Option.and_then ~fn:Json.get_array
+                             |> Option.unwrap_or ~default:[]
+                           in
+                           Test.assert_equal ~expected:2 ~actual:(List.length seats);
+                           let s0 = List.get_unchecked seats ~at:0 in
+                           let s1 = List.get_unchecked seats ~at:1 in
+                           let ba = json_str s0 "branch" in
+                           let bb = json_str s1 "branch" in
+                           let wa = json_str s0 "worktree" in
+                           let wb = json_str s1 "worktree" in
+                           let del =
+                             Json.obj [ ("id", Json.string th); ("files", Json.bool true) ]
+                           in
+                           (match
+                              gw_post ~port:gw.port ~path:"/api/thread/delete"
+                                ~headers:[ ("Content-Type", "application/json") ]
+                                ~body:(Json.to_string del)
+                            with
+                            | Error e -> Error e
+                            | Ok (status, body) ->
+                                Test.assert_equal ~expected:200 ~actual:status;
+                                Test.assert_equal ~expected:true
+                                  ~actual:(String.contains body "race_worktrees_removed");
+                                Test.assert_equal ~expected:false
+                                  ~actual:(Oasis.Agent.is_dir wa);
+                                Test.assert_equal ~expected:false
+                                  ~actual:(Oasis.Agent.is_dir wb);
+                                (match Git.git ~cwd:repo [ "branch"; "--list"; ba ] with
+                                 | Error e -> Error e
+                                 | Ok out ->
+                                     Test.assert_equal ~expected:true
+                                       ~actual:(String.contains out ba);
+                                     (match Git.git ~cwd:repo [ "branch"; "--list"; bb ] with
+                                      | Error e -> Error e
+                                      | Ok out2 ->
+                                          Test.assert_equal ~expected:true
+                                            ~actual:(String.contains out2 bb);
+                                          Ok ()))))))
+          ))
+let test_gateway_race_requires_repo = fun _ctx ->
+  let agents =
+    [
+      mk_agent ~command:(fix "agent_race_a.sh") ~args:[ "{prompt}" ] "race_a";
+      mk_agent ~command:(fix "agent_race_b.sh") ~args:[ "{prompt}" ] "race_b";
+    ]
+  in
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents
+         ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+      Config.workspace_mode = Config.Auto;
+      worktree_root = unique_dir "git-race-no-repo";
+    }
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      match
+        gw_post ~port:gw.port ~path:"/v1/chat/completions"
+          ~headers:
+            [
+              ("Content-Type", "application/json");
+              ("X-Oasis-Committee", "agent:race_a,agent:race_b");
+              ("X-Oasis-Race", "1");
+            ]
+          ~body:(chat_body "race without repo")
+      with
+      | Error e -> Error e
+      | Ok (status, body) ->
+          Test.assert_equal ~expected:400 ~actual:status;
+          Test.assert_equal ~expected:true
+            ~actual:(String.contains body "X-Oasis-Source-Repo");
+          Ok ())
+let test_gateway_race_rejects_account_seat = fun _ctx ->
+  let repo = unique_dir "git-race-account-repo" in
+  match mk_git_repo repo with
+  | Error e -> Error e
+  | Ok () -> (
+      let agents =
+        [ mk_agent ~command:(fix "agent_race_a.sh") ~args:[ "{prompt}" ] "race_a" ]
+      in
+      let config =
+        {
+          (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents
+             ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
+          Config.workspace_mode = Config.Auto;
+          worktree_root = unique_dir "git-race-account-worktrees";
+        }
+      in
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw -> (
+          match
+            gw_post ~port:gw.port ~path:"/v1/chat/completions"
+              ~headers:
+                [
+                  ("Content-Type", "application/json");
+                  ("X-Oasis-Committee", "account:acc_api,agent:race_a");
+                  ("X-Oasis-Race", "1");
+                  ("X-Oasis-Source-Repo", repo);
+                ]
+              ~body:(chat_body "race with account")
+          with
+          | Error e -> Error e
+          | Ok (status, body) ->
+              Test.assert_equal ~expected:400 ~actual:status;
+              Test.assert_equal ~expected:true
+                ~actual:(String.contains body "只支持本地 agent");
+              Ok ()))
+
 let test_gateway_review_rejects_running_turn = fun _ctx ->
   let repo = unique_dir "git-repo-running" in
   let root = unique_dir "git-worktrees-running" in
@@ -4935,10 +5213,10 @@ let test_git_worktree_isolation_and_diff = fun _ctx ->
   match mk_git_repo repo with
   | Error e -> Error e
   | Ok () -> (
-      match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-1" with
+      match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-1" () with
       | Error e -> Error e
       | Ok w1 -> (
-          match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-2" with
+          match Git.create_worktree ~worktree_root:root ~source_repo:repo ~thread_id:"th-git-2" () with
           | Error e -> Error e
           | Ok w2 -> (
               match write_text_file (w1.Git.worktree_path ^ "/src/main.ml") "let x = 1\n" with
@@ -5449,7 +5727,7 @@ let test_thread_history_oldest_first = fun _ctx ->
     }
   in
   let th : Oasis.Thread.thread =
-    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; gates = []; queue = [] }
+    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; gates = []; queue = []; races = [] }
   in
   let contents =
     Oasis.Thread.history_messages th
@@ -6518,6 +6796,10 @@ let tests =
     case ~size:Test.Large "gateway: worktree diff and line review resume the same agent" test_gateway_worktree_diff_and_review;
     case ~size:Test.Large "gateway: worktree mode requires a source repository" test_gateway_worktree_requires_repo;
     case ~size:Test.Large "gateway: review is rejected while a turn is running" test_gateway_review_rejects_running_turn;
+    case ~size:Test.Large "gateway: race uses one worktree per agent and compares diffs" test_gateway_race_worktrees_and_diffs;
+    case ~size:Test.Large "gateway: race delete keeps unmerged branches" test_gateway_race_delete_keeps_branches;
+    case ~size:Test.Large "gateway: race requires a source repository" test_gateway_race_requires_repo;
+    case ~size:Test.Large "gateway: race rejects API account seats" test_gateway_race_rejects_account_seat;
     case ~size:Test.Large "gateway: thread follow-up resumes the agent session" test_gateway_thread_resumes_agent_session;
     case ~size:Test.Large "gateway: caller deadline cancels account calls without failover" test_gateway_client_deadline_accounts;
     case ~size:Test.Large "gateway: agents run until cancelled" test_gateway_agent_runs_until_cancelled;

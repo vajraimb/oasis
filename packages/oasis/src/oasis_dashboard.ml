@@ -218,6 +218,12 @@ body.resizing{cursor:col-resize;user-select:none}
 .diff .trunc{padding:8px 20px;color:var(--warn);font-size:12px}
 .diff .untracked{padding:10px 20px;border-top:1px solid var(--line);font-size:12px}
 .diff .untracked .mono{color:var(--text)}
+.raceans{padding:10px 20px;border-bottom:1px solid var(--line)}
+.raceans .h{font-size:12px;color:var(--muted);margin-bottom:6px;display:flex;gap:10px;align-items:center}
+.raceans pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12px;line-height:1.55;max-height:320px;overflow:auto;margin:0}
+.racewarn{padding:8px 20px;border-bottom:1px solid var(--line);font-size:12px;color:var(--warn)}
+.racemeta{padding:8px 20px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap}
+.racemeta .mono{color:var(--text)}
 .turnblk{border-bottom:1px solid var(--line);padding:14px 20px}
 .turnblk .meta{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center}
 .turnblk .q{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:6px;padding:8px 11px;white-space:pre-wrap;word-break:break-word;margin:8px 0 10px;font-size:13px}
@@ -544,7 +550,8 @@ document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
 const S = { routeFold: localStorage.getItem('oasis_route_fold') === '1', tasks: [], sel: null, detail: null, filter: 'all', dirtyList: true, dirtyDetail: false,
             localAnswers: {}, refs: {}, pendingRef: null, detailTab: 'trace', openTools: new Set(), openText: new Set(),
             threads: [], selKey: null, selThread: null, thread: null, external: [], ext: null,
-            git: null, diff: null, reviews: [], pendingReviews: [], needs: [] };
+            git: null, diff: null, reviews: [], pendingReviews: [], needs: [],
+            races: [], raceSel: null, raceSeat: null, raceDiff: {} };
 
 /* ---------- command bar ---------- */
 let mode = '';
@@ -631,16 +638,23 @@ function renderPicker() {
       : '<div class="dim" style="padding:6px 10px">加载账户和 agent…</div>';
     box.innerHTML = '<div class="msel"><button id="cm-btn" type="button" title="选 2–3 个账户或 agent，汇总模型由路由器自动挑">成员 ' + committee.length + '/3 ▾</button><div class="pop" id="cm-pop">' +
       groups +
+      '<label style="display:flex;gap:8px;align-items:center;padding:8px 10px;border-top:1px solid var(--line)"><input type="checkbox" id="race-cb"' + (localStorage.getItem('oasis_race') === '1' ? ' checked' : '') + '><span class="mono">race</span><span class="dim">每个 agent 独立 worktree，结束后比较 diff（只支持 agent）</span></label>' +
       '<div class="dim" style="padding:6px 10px;border-top:1px solid var(--line);margin-top:4px">选 2–3 个账户或 agent；各家并行作答，再由路由器选一个模型汇总</div></div></div>';
     $('cm-btn').onclick = e => { e.stopPropagation(); $('cm-pop').classList.toggle('on'); };
     $('cm-pop').onclick = e => e.stopPropagation();
-    $('cm-pop').querySelectorAll('input').forEach(cb => cb.onchange = () => {
-      if (cb.dataset.health === 'err') { cb.checked = false; toast('这个账户目前不可用'); return; }
-      if (cb.checked && committee.length >= 3) { cb.checked = false; toast('最多选 3 个'); return; }
-      committee = cb.checked ? committee.concat(cb.value) : committee.filter(n => n !== cb.value);
-      localStorage.setItem('oasis_committee', JSON.stringify(committee));
-      $('cm-btn').textContent = '成员 ' + committee.length + '/3 ▾';
-      syncSum();
+    $('cm-pop').querySelectorAll('input').forEach(cb => {
+      if (cb.id === 'race-cb') {
+        cb.onchange = () => { localStorage.setItem('oasis_race', cb.checked ? '1' : '0'); syncSum(); };
+        return;
+      }
+      cb.onchange = () => {
+        if (cb.dataset.health === 'err') { cb.checked = false; toast('这个账户目前不可用'); return; }
+        if (cb.checked && committee.length >= 3) { cb.checked = false; toast('最多选 3 个'); return; }
+        committee = cb.checked ? committee.concat(cb.value) : committee.filter(n => n !== cb.value);
+        localStorage.setItem('oasis_committee', JSON.stringify(committee));
+        $('cm-btn').textContent = '成员 ' + committee.length + '/3 ▾';
+        syncSum();
+      };
     });
   } else box.innerHTML = '';
   syncSum();
@@ -684,7 +698,13 @@ async function run() {
   const headers = {};
   if (mode) headers['X-Oasis-Mode'] = mode;
   if (cat === 'pick') { headers['X-Oasis-Mode'] = 'agent'; headers['X-Oasis-Agent'] = pick; }
-  else if (cat === 'committee') headers['X-Oasis-Committee'] = committee.join(',');
+  else if (cat === 'committee') {
+    const race = localStorage.getItem('oasis_race') === '1';
+    if (race && !$('repo').value.trim()) { toast('race 需要填写 Git 源仓库'); return; }
+    if (race && committee.some(n => n.startsWith('account:'))) { toast('race 只支持 agent 成员'); return; }
+    headers['X-Oasis-Committee'] = committee.join(',');
+    if (race) headers['X-Oasis-Race'] = '1';
+  }
   else if (cat) headers['X-Oasis-Category'] = cat;
   $('run').disabled = true;
   setTimeout(() => { $('run').disabled = false; }, 600);
@@ -899,7 +919,7 @@ function select(key) {
     return;
   }
   S.ext = null;
-  if (S.selKey !== key) { S.openTools.clear(); S.openText.clear(); S.thread = null; S.git = null; S.diff = null; S.reviews = []; S.pendingReviews = []; }
+  if (S.selKey !== key) { S.openTools.clear(); S.openText.clear(); S.thread = null; S.git = null; S.diff = null; S.reviews = []; S.pendingReviews = []; S.races = []; S.raceSel = null; S.raceSeat = null; S.raceDiff = {}; }
   S.selKey = key;
   S.selThread = r.thread || null;
   S.sel = r.last ? r.last.id : null;
@@ -974,8 +994,12 @@ async function loadThread() {
     const before = sig(S.thread);
     const r = await fetch('/api/thread?id=' + encodeURIComponent(S.selThread));
     S.thread = r.ok ? await r.json() : null;
+    S.races = (S.thread && S.thread.races) || [];
+    if (S.raceSel && !S.races.some(x => x.id === S.raceSel)) S.raceSel = null;
+    if (!S.raceSel && S.races.length) S.raceSel = S.races[S.races.length - 1].id;
+    if (S.raceSeat && !(S.races.find(x => x.id === S.raceSel) || { seats: [] }).seats.some(s => s.seat === S.raceSeat)) S.raceSeat = null;
     const needs = !!(S.thread && ((S.thread.gates || []).some(g => g.status === 'open') || (S.thread.queue || []).length));
-    if (S.detailTab === 'conv' || S.detailTab === 'diff' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
+    if (S.detailTab === 'conv' || S.detailTab === 'diff' || S.detailTab === 'race' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
   } catch (e) {}
 }
 async function loadGit() {
@@ -1077,6 +1101,68 @@ function renderDiff() {
   const status = d.status ? '<details class="untracked"><summary>git status --porcelain</summary><pre style="white-space:pre-wrap;margin:6px 0 0;font-size:11px;color:var(--muted)">' + esc(d.status) + '</pre></details>' : '';
   return '<div class="diffwrap">' + head + bar + (d.truncated ? '<div class="trunc">diff 太大，已截断；请直接看 worktree。</div>' : '') +
     '<div class="diff">' + html + '</div>' + untracked + status + '</div>';
+}
+function raceDiffHtml(text) {
+  const lines = String(text || '').split('\n');
+  let html = '', oldNo = 0, newNo = 0, sawFile = false;
+  lines.forEach(line => {
+    if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('--- ') ||
+        line.startsWith('similarity index ') || line.startsWith('rename ')) return;
+    if (line.startsWith('+++ ')) { sawFile = true; html += '<div class="fl">' + esc(line.slice(4)) + '</div>'; return; }
+    if (line.startsWith('@@')) {
+      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) { oldNo = parseInt(m[1], 10); newNo = parseInt(m[2], 10); }
+      html += '<div class="dl hunk"><span class="ln"></span><span class="ln"></span><span class="tx">' + esc(line) + '</span></div>';
+      return;
+    }
+    if (line.startsWith('+')) { newNo++; html += '<div class="dl add"><span class="ln"></span><span class="ln">' + newNo + '</span><span class="tx">' + esc(line.slice(1)) + '</span></div>'; return; }
+    if (line.startsWith('-')) { oldNo++; html += '<div class="dl del"><span class="ln">' + oldNo + '</span><span class="ln"></span><span class="tx">' + esc(line.slice(1)) + '</span></div>'; return; }
+    if (line.startsWith(' ')) { oldNo++; newNo++; html += '<div class="dl"><span class="ln">' + oldNo + '</span><span class="ln">' + newNo + '</span><span class="tx">' + esc(line.slice(1)) + '</span></div>'; }
+  });
+  if (!sawFile) html = '<div class="empty">没有未提交的变更</div>';
+  return html;
+}
+function ensureRaceDiff(rid, seat) {
+  const key = rid + '|' + seat;
+  if (!S.raceDiff[key]) {
+    S.raceDiff[key] = { loading: true };
+    fetch('/api/thread/race/diff?thread=' + encodeURIComponent(S.selThread) + '&race=' + encodeURIComponent(rid) + '&seat=' + encodeURIComponent(seat))
+      .then(r => r.ok ? r.json() : { error: '读取 diff 失败' })
+      .then(j => { S.raceDiff[key] = j; if (S.detailTab === 'race') renderDetail(false); })
+      .catch(() => { S.raceDiff[key] = { error: '读取 diff 失败' }; renderDetail(false); });
+  }
+  return S.raceDiff[key];
+}
+function renderRace() {
+  const races = S.races || [];
+  if (!races.length) return '<div class="empty">这个对话还没有 race。选「委员会」模式，勾选 2–3 个 agent，再勾选「race」发起。</div>';
+  const race = races.find(r => r.id === S.raceSel) || races[races.length - 1];
+  if (!race || !race.seats || !race.seats.length) return '<div class="empty">这次 race 没有席位记录</div>';
+  const seat = race.seats.find(s => s.seat === S.raceSeat) || race.seats[0];
+  const raceTabs = races.length > 1
+    ? '<div class="dtabs">' + races.map(r => '<button class="dtab' + (r.id === race.id ? ' on' : '') + '" data-race="' + esc(r.id) + '">' + esc((r.prompt || 'race').slice(0, 18)) + '</button>').join('') + '</div>'
+    : '';
+  const seatTabs = '<div class="dtabs">' + race.seats.map(s => '<button class="dtab' + (s.seat === seat.seat ? ' on' : '') + '" data-seat="' + esc(s.seat) + '">' + esc(s.seat.replace('（agent）', '')) + ' · ' + esc(s.status) + '</button>').join('') + '</div>';
+  const meta = '<div class="racemeta"><span>仓库 <span class="mono">' + esc(race.source_repo || '') + '</span></span>' +
+    '<span>基线 <span class="mono">' + esc((race.base_ref || '').slice(0, 12)) + '</span></span>' +
+    '<span>席位 <b>' + race.seats.length + '</b></span></div>';
+  const warn = '<div class="racewarn">每个席位在自己的 worktree/分支里改；没有自动合并。选一个分支自己 merge，或把 diff 发给 agent 继续。</div>';
+  const seatMeta = '<div class="racemeta"><span>分支 <span class="mono">' + esc(seat.branch) + '</span></span>' +
+    '<span>worktree <span class="mono">' + esc(seat.worktree) + '</span></span>' +
+    '<span>状态 <b>' + esc(seat.status) + '</b></span>' +
+    (seat.error ? '<span style="color:var(--err)">' + esc(seat.error) + '</span>' : '') + '</div>';
+  const answer = seat.answer ? '<div class="raceans"><div class="h">回答</div><pre>' + esc(seat.answer) + '</pre></div>' : '';
+  const dd = ensureRaceDiff(race.id, seat.seat);
+  let body;
+  if (dd.loading) body = '<div class="empty">读取 diff…</div>';
+  else if (dd.error) body = '<div class="empty">' + esc(dd.error) + '</div>';
+  else {
+    const untracked = (dd.untracked && dd.untracked.length)
+      ? '<div class="untracked"><div><b>未跟踪文件</b></div>' + dd.untracked.map(p => '<div class="mono">' + esc(p) + '</div>').join('') + '</div>' : '';
+    const status = dd.status_text ? '<details class="untracked"><summary>git status --porcelain</summary><pre style="white-space:pre-wrap;margin:6px 0 0;font-size:11px;color:var(--muted)">' + esc(dd.status_text) + '</pre></details>' : '';
+    body = '<div class="diff">' + raceDiffHtml(dd.diff) + '</div>' + (dd.truncated ? '<div class="trunc">diff 太大，已截断；请直接看 worktree。</div>' : '') + untracked + status;
+  }
+  return '<div class="diffwrap">' + raceTabs + meta + warn + seatTabs + seatMeta + answer + body + '</div>';
 }
 async function submitReviews() {
   if (!S.selThread || !S.pendingReviews.length) return;
@@ -1375,26 +1461,34 @@ function renderDetail(scrollEnd) {
     const th = S.thread;
     const saved = th && th.turns ? th.turns.map(x => x.answer || '').filter(Boolean).join('\n\n') : '';
     const gitThread = !!(th && (th.worktree_path || th.source_repo));
+    const hasRace = !!(S.races && S.races.length);
     S.pdfTitle = (th && th.title) || 'Oasis';
     S.pdfText = saved;
     if (!isPhone() || !saved) S.detailTab = S.detailTab === 'files' ? 'conv' : S.detailTab;
     if (!gitThread && S.detailTab === 'diff') S.detailTab = 'conv';
+    if (!hasRace && S.detailTab === 'race') S.detailTab = 'conv';
     if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
     const onFiles = isPhone() && S.detailTab === 'files' && !!saved;
     const onDiff = S.detailTab === 'diff';
-    const showTabs = (isPhone() && saved) || gitThread;
+    const onRace = S.detailTab === 'race';
+    const showTabs = (isPhone() && saved) || gitThread || hasRace;
     const tabs = showTabs ? '<div class="dtabs">' +
-      '<button class="dtab' + (S.detailTab === 'conv' || (!onFiles && !onDiff) ? ' on' : '') + '" data-t="conv">对话</button>' +
+      '<button class="dtab' + (S.detailTab === 'conv' || (!onFiles && !onDiff && !onRace) ? ' on' : '') + '" data-t="conv">对话</button>' +
       (saved ? '<button class="dtab' + (onFiles ? ' on' : '') + '" data-t="files">产出</button>' : '') +
-      (gitThread ? '<button class="dtab' + (onDiff ? ' on' : '') + '" data-t="diff">变更</button>' : '') + '</div>' : '';
+      (gitThread ? '<button class="dtab' + (onDiff ? ' on' : '') + '" data-t="diff">变更</button>' : '') +
+      (hasRace ? '<button class="dtab' + (onRace ? ' on' : '') + '" data-t="race">对比</button>' : '') + '</div>' : '';
     box.innerHTML = '<div class="dhead"><div class="dtitle">' + esc(th ? th.title : '加载…') + '</div><div class="chips"><span>历史对话（网关重启前的记录，执行过程未保存）</span>' +
       (th ? '<span><b>' + th.turns.length + '</b> 轮</span>' : '') + '<span class="mono dim">' + esc(S.selThread) + '</span>' +
       '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' + tabs +
       gateBanner(th) + queueHtml(th) +
-      '<div class="scroll">' + (onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
+      '<div class="scroll">' + (onRace ? renderRace() : onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
     $('del-btn').onclick = deleteSel;
     if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
-    box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; renderDetail(false); });
+    box.querySelectorAll('.dtab').forEach(b => b.onclick = () => {
+      if (b.dataset.race) { S.raceSel = b.dataset.race; S.raceSeat = null; renderDetail(false); return; }
+      if (b.dataset.seat) { S.raceSeat = b.dataset.seat; renderDetail(false); return; }
+      S.detailTab = b.dataset.t; renderDetail(false);
+    });
     wireReviewControls(box);
     wireGateControls(box);
     const sc0 = box.querySelector('.scroll'); if (sc0 && scrollEnd) sc0.scrollTop = sc0.scrollHeight;
@@ -1410,7 +1504,9 @@ function renderDetail(scrollEnd) {
   const nTurns = Math.max(tts.length, S.thread ? S.thread.turns.length : 0);
   if (S.detailTab === 'conv' && nTurns < 2) S.detailTab = 'trace';
   const gitThread = !!(S.thread && (S.thread.worktree_path || S.thread.source_repo));
+  const hasRace = !!(S.races && S.races.length);
   if (!gitThread && S.detailTab === 'diff') S.detailTab = 'trace';
+  if (!hasRace && S.detailTab === 'race') S.detailTab = 'trace';
   if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
   const ws = wsId();
   const ref = S.refs[d.id];
@@ -1451,9 +1547,10 @@ function renderDetail(scrollEnd) {
       '<button class="dtab' + (S.detailTab === 'answer' ? ' on' : '') + '" data-t="answer">输出</button>' +
       (nTurns > 1 ? '<button class="dtab' + (S.detailTab === 'conv' ? ' on' : '') + '" data-t="conv">对话 · ' + nTurns + ' 轮</button>' : '') +
       (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') +
-      (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') + '</div>' +
+      (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') +
+      (hasRace ? '<button class="dtab' + (S.detailTab === 'race' ? ' on' : '') + '" data-t="race">对比</button>' : '') + '</div>' +
     gateBanner(S.thread) + queueHtml(S.thread) +
-    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
+    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'race' ? renderRace() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
   if ($('route-tog')) $('route-tog').onclick = toggleRoute;
   if ($('del-btn')) $('del-btn').onclick = deleteSel;
   if ($('wd-chip')) $('wd-chip').onclick = () => copy(d.workdir);
@@ -1461,7 +1558,11 @@ function renderDetail(scrollEnd) {
   if ($('ws-reload')) $('ws-reload').onclick = () => loadWorkspace(S.ws.id);
   if ($('ws-close')) $('ws-close').onclick = () => { S.wsFile = null; renderDetail(false); };
   box.querySelectorAll('.files .f').forEach(el => el.onclick = () => openFile(el.dataset.p));
-  box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; if (S.detailTab === 'conv') loadThread(); renderDetail(S.detailTab === 'trace' || S.detailTab === 'conv'); });
+  box.querySelectorAll('.dtab').forEach(b => b.onclick = () => {
+    if (b.dataset.race) { S.raceSel = b.dataset.race; S.raceSeat = null; renderDetail(false); return; }
+    if (b.dataset.seat) { S.raceSeat = b.dataset.seat; renderDetail(false); return; }
+    S.detailTab = b.dataset.t; if (S.detailTab === 'conv') loadThread(); renderDetail(S.detailTab === 'trace' || S.detailTab === 'conv');
+  });
   wireReviewControls(box);
   wireGateControls(box);
   if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;

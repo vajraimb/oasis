@@ -342,7 +342,7 @@ let resolve_worktree = fun (state : state) ~thread_id ~source_repo ->
                 match
                   Oasis_git.create_worktree
                     ~worktree_root:config.Oasis_config.worktree_root
-                    ~source_repo:repo ~thread_id
+                    ~source_repo:repo ~thread_id ()
                 with
                 | Error e -> Error e
                 | Ok info ->
@@ -530,6 +530,13 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
   let follow_up = Option.is_some last_turn && not explicit_mode && Option.is_none explicit_category in
   let last_mode = match last_turn with Some x when follow_up -> x.Oasis_thread.mode | _ -> "" in
   let last_executor = match last_turn with Some x -> x.Oasis_thread.executor | None -> "" in
+  let race =
+    match get_header ctx "x-oasis-race" with
+    | Some v ->
+        let v = String.lowercase_ascii (String.trim v) in
+        String.equal v "1" || String.equal v "true" || String.equal v "yes"
+    | None -> false
+  in
   let committee =
     match get_header ctx "x-oasis-committee" |> Option.map ~fn:Oasis_committee.parse_members with
     | Some m -> m
@@ -554,11 +561,11 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
   in
   (* A committee keeps the answers that arrived. The header bounds each seat
      instead of cancelling the whole request. *)
-  if List.is_empty committee then
+  if List.is_empty committee && not race then
     (match header_timeout ctx with Some secs -> arm_deadline state ~request_id ~secs | None -> ());
-  if not (List.is_empty committee) then
+  if race || not (List.is_empty committee) then
     Oasis_committee.handle state ctx body ~members:committee ~category ~goal ~request_id ~workspace:thread_id
-      ~workdir:requested_workdir ~seat_timeout_s
+      ~workdir:requested_workdir ~seat_timeout_s ~race ~source_repo
   else
   let mode =
     match get_header ctx "x-oasis-mode" with

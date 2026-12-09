@@ -340,6 +340,12 @@ zcode / dsh / grok 断连都不算配额。
 - `POST /api/thread/review` 存行级评论（path/line/side/body），并作为下一轮交给上一轮的同一个 agent，仍在同一工作树、
   同一 CLI 会话；当前轮还在跑时返回 409，不打断它。`POST /api/thread/review/resolve` 标记评论已处理。
 - 删除工作树只执行 `git worktree remove`；未合并回基线的分支保留并在响应 `branches_kept` 里说明，不执行 `git branch -D`。
+- **race（第四单）**：`X-Oasis-Race: 1` + `X-Oasis-Committee: agent:a,agent:b` + `X-Oasis-Source-Repo`。
+  只支持本地 agent，2–3 席；每席独立 `<worktree_root>/<thread>-<race-id>-<i>-<agent>` 和 `oasis/<...>` 分支，
+  所有席位共用创建时的同一个 base commit。race 是显式请求：即使 `workspace.mode = "dir"`，只要给了
+  `X-Oasis-Source-Repo` 也会建 worktree；没有仓库直接 400。结束后每席的 answer 和 diff 记在对话的 `races` 列表：
+  `GET /api/thread/race?thread=` 返回元数据，`GET /api/thread/race/diff?thread=&race=&seat=` 返回该席 diff。
+  不自动合并、不 commit、不 push；删除对话时清理所有 race worktree，未合并分支保留。
 - 限制：agent 仍可以按绝对路径写到别处，目录只是默认位置，不是沙箱
 
 #### 2.6.6 统一任务状态、提问 gate 与排队

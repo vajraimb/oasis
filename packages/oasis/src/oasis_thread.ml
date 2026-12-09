@@ -62,9 +62,40 @@ type queued_message = {
   created_ms: int;
 }
 
+(** One seat of a race: an agent, its own worktree and branch, the answer it
+    wrote, and how it ended. Diffs are generated on demand from [worktree_path]
+    and [base_ref] so threads.json does not carry megabytes of patch text. *)
+type race_seat = {
+  seat_name: string;
+  worktree_path: string;
+  branch: string;
+  base_ref: string;
+  answer: string;
+  status: string;  (** "ok" | "error" | "timeout" *)
+  error: string;
+  latency_ms: int;
+}
+
+(** The same prompt sent to 2–3 agents, each in its own worktree. Nothing is
+    merged automatically; the user compares the seats and decides. *)
+type race = {
+  race_id: string;
+  request_id: string;
+  prompt: string;
+  source_repo: string;  (** repository the seats were branched from *)
+  base_ref: string;
+  seats: race_seat list;
+  summary: string;
+  created_ms: int;
+}
+
 let max_queue = 10
 
 let max_queued_body = 64 * 1024
+
+let max_races = 10
+
+let max_race_answer = 8000
 
 type thread = {
   id: string;
@@ -83,6 +114,7 @@ type thread = {
   reviews: review_comment list;  (** line comments, oldest first *)
   gates: gate list;  (** questions waiting for the user, oldest first *)
   queue: queued_message list;  (** follow-ups waiting for a free turn, oldest first *)
+  races: race list;  (** race comparisons, oldest first, capped *)
 }
 
 type t = (string, thread) ConcurrentHashMap.t
@@ -128,6 +160,7 @@ let ensure = fun (t : t) ~id ~title ->
              reviews = [];
              gates = [];
              queue = [];
+             races = [];
            }, ()))
 
 let append_turn = fun (t : t) ~id (turn : turn) ->
@@ -173,6 +206,28 @@ let set_workdir = fun (t : t) ~id ~workdir -> update t ~id ~fn:(fun th -> { th w
 
 let set_git = fun (t : t) ~id ~source_repo ~worktree_path ~branch ~base_ref ->
   update t ~id ~fn:(fun th -> { th with source_repo; worktree_path; branch; base_ref })
+
+let new_race_id = fun () ->
+  let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
+  "race-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
+
+let add_race = fun (t : t) ~id (race : race) ->
+  let race =
+    { race with seats = List.map race.seats ~fn:(fun s -> { s with answer = Oasis_steps.clip s.answer max_race_answer }) }
+  in
+  update t ~id ~fn:(fun th ->
+    let races = th.races @ [ race ] in
+    let races =
+      if List.length races > max_races then
+        List.rev races |> List.take ~len:max_races |> List.rev
+      else races
+    in
+    { th with races })
+
+let find_race = fun (th : thread) ~race_id ->
+  List.find th.races ~fn:(fun r -> String.equal r.race_id race_id)
+
+let latest_race = fun (th : thread) -> List.head (List.rev th.races)
 
 let add_reviews = fun (t : t) ~id comments ->
   update t ~id ~fn:(fun th ->
@@ -266,7 +321,7 @@ let new_queue_id = fun () ->
   "q-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
 
 let open_gates = fun (th : thread) ->
-  List.filter th.gates ~fn:(fun g -> String.equal g.status "open")
+  List.filter th.gates ~fn:(fun (g : gate) -> String.equal g.status "open")
 
 let has_open_gate = fun (th : thread) -> not (List.is_empty (open_gates th))
 
@@ -274,10 +329,10 @@ let has_open_gate = fun (th : thread) -> not (List.is_empty (open_gates th))
     running turn ended. *)
 let pending_gate = fun (th : thread) ->
   List.rev th.gates
-  |> List.find ~fn:(fun g -> String.equal g.status "answered" && g.resume_pending)
+  |> List.find ~fn:(fun (g : gate) -> String.equal g.status "answered" && g.resume_pending)
 
 let find_gate = fun (th : thread) ~gate_id ->
-  List.find th.gates ~fn:(fun g -> String.equal g.gate_id gate_id)
+  List.find th.gates ~fn:(fun (g : gate) -> String.equal g.gate_id gate_id)
 
 let add_gate = fun (t : t) ~id ~question ~options ~asked_by ~request_id ->
   let gate_id = new_gate_id () in
@@ -316,10 +371,10 @@ let answer_gate = fun (t : t) ~id ~gate_id ~answer ->
   update t ~id ~fn:(fun th ->
     match find_gate th ~gate_id with
     | None -> th
-    | Some g when not (String.equal g.status "open") ->
+    | Some (g : gate) when not (String.equal g.status "open") ->
         result := Gate_already_answered g;
         th
-    | Some g ->
+    | Some (g : gate) ->
         let answered =
           {
             g with
@@ -333,7 +388,7 @@ let answer_gate = fun (t : t) ~id ~gate_id ~answer ->
         {
           th with
           gates =
-            List.map th.gates ~fn:(fun x ->
+            List.map th.gates ~fn:(fun (x : gate) ->
               if String.equal x.gate_id gate_id then answered else x);
         });
   !result
@@ -342,12 +397,12 @@ let cancel_gate = fun (t : t) ~id ~gate_id ->
   let result = ref false in
   update t ~id ~fn:(fun th ->
     match find_gate th ~gate_id with
-    | Some g when String.equal g.status "open" ->
+    | Some (g : gate) when String.equal g.status "open" ->
         result := true;
         {
           th with
           gates =
-            List.map th.gates ~fn:(fun x ->
+            List.map th.gates ~fn:(fun (x : gate) ->
               if String.equal x.gate_id gate_id then
                 { x with status = "cancelled"; answered_ms = now_ms (); resume_pending = false }
               else x);
@@ -360,7 +415,7 @@ let clear_gate_resume = fun (t : t) ~id ~gate_id ->
     {
       th with
       gates =
-        List.map th.gates ~fn:(fun g ->
+        List.map th.gates ~fn:(fun (g : gate) ->
           if String.equal g.gate_id gate_id then { g with resume_pending = false } else g);
     })
 
@@ -545,6 +600,54 @@ let queued_json = fun (q : queued_message) ->
 
 let queue_json = fun (th : thread) -> Json.array (List.map th.queue ~fn:queued_json)
 
+let race_seat_json = fun (s : race_seat) ->
+  Json.obj
+    [
+      ("seat", Json.string s.seat_name);
+      ("worktree", Json.string s.worktree_path);
+      ("branch", Json.string s.branch);
+      ("base_ref", Json.string s.base_ref);
+      ("answer", Json.string s.answer);
+      ("status", Json.string s.status);
+      ("error", Json.string s.error);
+      ("latency_ms", Json.int s.latency_ms);
+    ]
+
+let race_json = fun (r : race) ->
+  Json.obj
+    [
+      ("id", Json.string r.race_id);
+      ("request_id", Json.string r.request_id);
+      ("prompt", Json.string r.prompt);
+      ("source_repo", Json.string r.source_repo);
+      ("base_ref", Json.string r.base_ref);
+      ("seats", Json.array (List.map r.seats ~fn:race_seat_json));
+      ("summary", Json.string r.summary);
+      ("created_ms", Json.int r.created_ms);
+    ]
+
+(** Compact form for /api/threads: no answers or patch text. *)
+let race_summary_json = fun (r : race) ->
+  Json.obj
+    [
+      ("id", Json.string r.race_id);
+      ("request_id", Json.string r.request_id);
+      ("source_repo", Json.string r.source_repo);
+      ("base_ref", Json.string r.base_ref);
+      ("created_ms", Json.int r.created_ms);
+      ( "seats",
+        Json.array
+          (List.map r.seats ~fn:(fun s ->
+               Json.obj
+                 [
+                   ("seat", Json.string s.seat_name);
+                   ("branch", Json.string s.branch);
+                   ("status", Json.string s.status);
+                 ])) );
+    ]
+
+let races_json = fun (th : thread) -> Json.array (List.map th.races ~fn:race_json)
+
 let to_json = fun (th : thread) ->
   Json.obj
     [
@@ -565,6 +668,7 @@ let to_json = fun (th : thread) ->
       ("reviews", reviews_json th);
       ("gates", gates_json th);
       ("queue", queue_json th);
+      ("races", races_json th);
     ]
 
 let summary_json = fun (th : thread) ->
@@ -583,6 +687,7 @@ let summary_json = fun (th : thread) ->
       ("needs", Json.int (List.length (open_gates th)));
       ("queued", Json.int (queue_len th));
       ("gate", match open_gates th with g :: _ -> gate_json g | [] -> Json.null);
+      ("race", match latest_race th with Some r -> race_summary_json r | None -> Json.null);
       ( "quota",
         match last with
         | Some x when x.quota_until_ms > 0 ->
@@ -694,6 +799,36 @@ let of_json = fun (j : Json.t) ->
                     |> List.filter_map ~fn:(fun (k, v) ->
                       Json.get_string v |> Option.map ~fn:(fun x -> (k, x)));
                   created_ms = i q "created_ms";
+                });
+        races =
+          Json.get_field "races" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+          |> List.filter_map ~fn:(fun r ->
+            let race_id = s r "id" in
+            if String.is_empty race_id then None
+            else
+              Some
+                {
+                  race_id;
+                  request_id = s r "request_id";
+                  prompt = s r "prompt";
+                  source_repo = s r "source_repo";
+                  base_ref = s r "base_ref";
+                  summary = s r "summary";
+                  created_ms = i r "created_ms";
+                  seats =
+                    Json.get_field "seats" r |> Option.and_then ~fn:Json.get_array
+                    |> Option.unwrap_or ~default:[]
+                    |> List.map ~fn:(fun x ->
+                      {
+                        seat_name = s x "seat";
+                        worktree_path = s x "worktree";
+                        branch = s x "branch";
+                        base_ref = s x "base_ref";
+                        answer = s x "answer";
+                        status = (let v = s x "status" in if String.is_empty v then "error" else v);
+                        error = s x "error";
+                        latency_ms = i x "latency_ms";
+                      });
                 });
       }
 
