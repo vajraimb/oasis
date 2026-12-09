@@ -52,6 +52,25 @@ type gate = {
   resume_pending: bool;  (** answered while a turn was running *)
 }
 
+(** A tool call waiting for a human decision. Unlike a gate, the agent process
+    is still alive and blocked inside the MCP [oasis_approve] call. The first
+    decision wins; a timeout or gateway restart denies it. [input] is the
+    tool's JSON arguments, clipped so threads.json stays small. *)
+type approval = {
+  approval_id: string;
+  tool: string;
+  input: string;
+  summary: string;
+  agent: string;
+  request_id: string;
+  created_ms: int;
+  expires_ms: int;
+  status: string;  (** "open" | "allowed" | "denied" | "expired" | "cancelled" *)
+  decided_ms: int;
+  reason: string;
+  decided_by: string;  (** "user" | "timeout" | "restart" | "turn-end" *)
+}
+
 (** A follow-up that arrived while the thread was busy. [body] is the original
     request JSON; [headers] are the routing hints needed to replay it. *)
 type queued_message = {
@@ -97,6 +116,10 @@ let max_races = 10
 
 let max_race_answer = 8000
 
+let max_approvals = 20
+
+let max_approval_input = 8000
+
 type thread = {
   id: string;
   title: string;
@@ -112,6 +135,7 @@ type thread = {
   branch: string;  (** oasis/<thread-id> when a worktree exists *)
   base_ref: string;  (** commit the worktree was created from, not a branch name *)
   reviews: review_comment list;  (** line comments, oldest first *)
+  approvals: approval list;  (** tool approvals, oldest first, capped *)
   gates: gate list;  (** questions waiting for the user, oldest first *)
   queue: queued_message list;  (** follow-ups waiting for a free turn, oldest first *)
   races: race list;  (** race comparisons, oldest first, capped *)
@@ -158,6 +182,7 @@ let ensure = fun (t : t) ~id ~title ->
              branch = "";
              base_ref = "";
              reviews = [];
+             approvals = [];
              gates = [];
              queue = [];
              races = [];
@@ -320,6 +345,153 @@ let new_queue_id = fun () ->
   let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
   "q-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
 
+let new_approval_id = fun () ->
+  let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
+  "ap-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (pick 1000000)
+
+let open_approvals = fun (th : thread) ->
+  List.filter th.approvals ~fn:(fun (a : approval) -> String.equal a.status "open")
+
+let has_open_approval = fun (th : thread) -> not (List.is_empty (open_approvals th))
+
+let pending_approval = fun (th : thread) -> List.head (open_approvals th)
+
+let find_approval = fun (th : thread) ~approval_id ->
+  List.find th.approvals ~fn:(fun (a : approval) -> String.equal a.approval_id approval_id)
+
+let add_approval = fun (t : t) ~id ~tool ~input ~summary ~agent ~request_id ~expires_ms ->
+  let approval_id = new_approval_id () in
+  update t ~id ~fn:(fun th ->
+    let approvals = th.approvals @ [
+      {
+        approval_id;
+        tool = Oasis_steps.clip tool 200;
+        input = Oasis_steps.clip input max_approval_input;
+        summary = Oasis_steps.clip summary 1000;
+        agent;
+        request_id;
+        created_ms = now_ms ();
+        expires_ms;
+        status = "open";
+        decided_ms = 0;
+        reason = "";
+        decided_by = "";
+      };
+    ] in
+    let approvals =
+      if List.length approvals > max_approvals then
+        List.rev approvals |> List.take ~len:max_approvals |> List.rev
+      else approvals
+    in
+    { th with approvals });
+  approval_id
+
+type approval_result =
+  | Approval_decided of approval
+  | Approval_already_decided of approval
+  | Approval_missing
+
+(** First decision wins. [decision] is "allow" or "deny". *)
+let decide_approval = fun (t : t) ~id ~approval_id ~decision ~reason ~decided_by ->
+  let result = ref Approval_missing in
+  update t ~id ~fn:(fun th ->
+    match find_approval th ~approval_id with
+    | None -> th
+    | Some (a : approval) when not (String.equal a.status "open") ->
+        result := Approval_already_decided a;
+        th
+    | Some (a : approval) ->
+        let status = if String.equal decision "allow" then "allowed" else "denied" in
+        let decided =
+          {
+            a with
+            status;
+            decided_ms = now_ms ();
+            reason = Oasis_steps.clip reason 2000;
+            decided_by;
+          }
+        in
+        result := Approval_decided decided;
+        {
+          th with
+          approvals =
+            List.map th.approvals ~fn:(fun (x : approval) ->
+              if String.equal x.approval_id approval_id then decided else x);
+        });
+  !result
+
+let expire_approval = fun (t : t) ~id ~approval_id ~reason ->
+  let changed = ref false in
+  update t ~id ~fn:(fun th ->
+    match find_approval th ~approval_id with
+    | Some (a : approval) when String.equal a.status "open" ->
+        changed := true;
+        {
+          th with
+          approvals =
+            List.map th.approvals ~fn:(fun (x : approval) ->
+              if String.equal x.approval_id approval_id then
+                {
+                  x with
+                  status = "expired";
+                  decided_ms = now_ms ();
+                  reason;
+                  decided_by = "timeout";
+                }
+              else x);
+        }
+    | _ -> th);
+  !changed
+
+(** The turn ended (cancel, crash, or normal finish) while an approval was
+    still open; no process is left to consume a decision. *)
+let cancel_open_approvals = fun (t : t) ~id ~reason ->
+  let n = ref 0 in
+  update t ~id ~fn:(fun th ->
+    if not (has_open_approval th) then th
+    else
+      {
+        th with
+        approvals =
+          List.map th.approvals ~fn:(fun (a : approval) ->
+            if String.equal a.status "open" then (
+              n := !n + 1;
+              {
+                a with
+                status = "cancelled";
+                decided_ms = now_ms ();
+                reason;
+                decided_by = "turn-end";
+              })
+            else a);
+      });
+  !n
+
+(** A gateway restart killed every blocked agent, so no open approval can
+    still be answered. Mark them expired and report how many changed. *)
+let expire_open_approvals = fun (t : t) ->
+  let n = ref 0 in
+  ConcurrentHashMap.values t
+  |> List.for_each ~fn:(fun th ->
+         if has_open_approval th then
+           update t ~id:th.id ~fn:(fun th ->
+             {
+               th with
+               approvals =
+                 List.map th.approvals ~fn:(fun (a : approval) ->
+                   if String.equal a.status "open" then (
+                     n := !n + 1;
+                     {
+                       a with
+                       status = "expired";
+                       decided_ms = now_ms ();
+                       reason = "网关重启，等待批准的 agent 进程已结束";
+                       decided_by = "restart";
+                     })
+                   else a);
+             }));
+  !n
+
 let open_gates = fun (th : thread) ->
   List.filter th.gates ~fn:(fun (g : gate) -> String.equal g.status "open")
 
@@ -474,10 +646,12 @@ let remove_queued = fun (t : t) ~id ~queue_id ->
 
 let queue_len = fun (th : thread) -> List.length th.queue
 
-(** The one status the dashboard, the iOS app and the scheduler share.
-    [waiting_approval] is reserved for a later permission gate. *)
+(** The one status the dashboard, the iOS app and the scheduler share. A
+    blocked approval is reported before [running]: the agent process is
+    alive, but the thing the user must do is approve or deny. *)
 let state_of = fun (th : thread) ->
-  if has_running_turn th then "running"
+  if has_open_approval th then "waiting_approval"
+  else if has_running_turn th then "running"
   else if has_open_gate th then "waiting_input"
   else if Option.is_some (pending_gate th) || not (List.is_empty th.queue) then "queued"
   else
@@ -588,6 +762,25 @@ let gate_json = fun (g : gate) ->
 
 let gates_json = fun (th : thread) -> Json.array (List.map th.gates ~fn:gate_json)
 
+let approval_json = fun (a : approval) ->
+  Json.obj
+    [
+      ("id", Json.string a.approval_id);
+      ("tool", Json.string a.tool);
+      ("input", Json.string a.input);
+      ("summary", Json.string a.summary);
+      ("agent", Json.string a.agent);
+      ("request_id", Json.string a.request_id);
+      ("created_ms", Json.int a.created_ms);
+      ("expires_ms", Json.int a.expires_ms);
+      ("status", Json.string a.status);
+      ("decided_ms", Json.int a.decided_ms);
+      ("reason", Json.string a.reason);
+      ("decided_by", Json.string a.decided_by);
+    ]
+
+let approvals_json = fun (th : thread) -> Json.array (List.map th.approvals ~fn:approval_json)
+
 let queued_json = fun (q : queued_message) ->
   Json.obj
     [
@@ -666,6 +859,7 @@ let to_json = fun (th : thread) ->
       ("branch", Json.string th.branch);
       ("base_ref", Json.string th.base_ref);
       ("reviews", reviews_json th);
+      ("approvals", approvals_json th);
       ("gates", gates_json th);
       ("queue", queue_json th);
       ("races", races_json th);
@@ -684,9 +878,10 @@ let summary_json = fun (th : thread) ->
       ("executor", Json.string (match last with Some x -> x.executor | None -> ""));
       ("mode", Json.string (match last with Some x -> x.mode | None -> ""));
       ("last_request_id", Json.string (match last with Some x -> x.request_id | None -> ""));
-      ("needs", Json.int (List.length (open_gates th)));
+      ("needs", Json.int (List.length (open_gates th) + List.length (open_approvals th)));
       ("queued", Json.int (queue_len th));
       ("gate", match open_gates th with g :: _ -> gate_json g | [] -> Json.null);
+      ("approval", match pending_approval th with Some a -> approval_json a | None -> Json.null);
       ("race", match latest_race th with Some r -> race_summary_json r | None -> Json.null);
       ( "quota",
         match last with
@@ -761,6 +956,23 @@ let of_json = fun (j : Json.t) ->
               resolved =
                 Json.get_field "resolved" r |> Option.and_then ~fn:Json.get_bool
                 |> Option.unwrap_or ~default:false;
+            });
+        approvals =
+          Json.get_field "approvals" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+          |> List.map ~fn:(fun a ->
+            {
+              approval_id = s a "id";
+              tool = s a "tool";
+              input = s a "input";
+              summary = s a "summary";
+              agent = s a "agent";
+              request_id = s a "request_id";
+              created_ms = i a "created_ms";
+              expires_ms = i a "expires_ms";
+              status = (let v = s a "status" in if String.is_empty v then "open" else v);
+              decided_ms = i a "decided_ms";
+              reason = s a "reason";
+              decided_by = s a "decided_by";
             });
         gates =
           Json.get_field "gates" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]

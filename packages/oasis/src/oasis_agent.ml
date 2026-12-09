@@ -119,6 +119,50 @@ let with_resume = fun (a : agent) ~session ->
           Some { a with args_template = ra @ a.args_template }
     )
 
+(** Removes a flag and its following value. Used before adding the approval
+    flags so a user template cannot keep [--dangerously-skip-permissions] or
+    a bypass permission mode. *)
+let strip_flag_with_value = fun args flags ->
+  let rec loop acc = function
+    | [] -> List.rev acc
+    | x :: rest when List.any flags ~fn:(String.equal x) -> (
+        match rest with
+        | [] -> List.rev acc
+        | _ :: tail -> loop acc tail)
+    | x :: rest -> loop (x :: acc) rest
+  in
+  loop [] args
+
+(** Starts a Claude Code turn with the MCP approval tool instead of bypassing
+    permissions. The MCP config file registers Oasis and carries the thread
+    id, so [oasis_approve] knows which thread is blocked even when the same
+    agent is running in more than one conversation. *)
+let with_permission_tool = fun (a : agent) ~tool ~mcp_config ->
+  let args =
+    List.filter a.args_template ~fn:(fun x ->
+      not (String.equal x "--dangerously-skip-permissions"))
+  in
+  let args =
+    strip_flag_with_value args
+      [ "--permission-mode"; "--permission-prompt-tool"; "--mcp-config" ]
+  in
+  let extra =
+    [
+      "--permission-mode";
+      "default";
+      "--permission-prompt-tool";
+      tool;
+      "--mcp-config";
+      mcp_config;
+    ]
+  in
+  let rec before_prompt acc = function
+    | [] -> List.rev acc @ extra
+    | "{prompt}" :: tail -> List.rev acc @ extra @ ("{prompt}" :: tail)
+    | x :: tail -> before_prompt (x :: acc) tail
+  in
+  { a with args_template = before_prompt [] args }
+
 (** The CLI session id a stdout line announces ([session_id] for claude,
     cursor-agent, gemini, pie; [sessionId] for grok). *)
 let session_id_of_line = Oasis_adapter.session_id_of_line
@@ -330,6 +374,10 @@ let missing_codebuddy_bundle = fun note ->
 let cli_env = fun (a : agent) ->
   match command_name a with
   | "codebuddy" -> ("CODEBUDDY_SKIP_BUILTIN_MARKETPLACE", "1") :: codebuddy_bundle_env a.command
+  | "claude" ->
+      (* The permission prompt tool blocks until a human decides; give the
+         MCP call enough time to cover approval.timeout_s. *)
+      [ ("MCP_TIMEOUT", "60000"); ("MCP_TOOL_TIMEOUT", "600000") ]
   | _ -> []
 
 let child_env = fun ?(extra = []) (a : agent) ->

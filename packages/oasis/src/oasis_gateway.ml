@@ -77,7 +77,10 @@ let start = fun ~config_path ?(config : Oasis_config.t option) ~port () ->
       Oasis_signals.load_latency state.signals ~path:(data_path state "latency.json");
       Oasis_quality.load state.quality ~path:(quality_file state);
       Oasis_thread.load state.threads ~path:(threads_file state);
-      if Oasis_thread.mark_interrupted state.threads > 0 then Oasis_thread.save state.threads ~path:(threads_file state);
+      let interrupted = Oasis_thread.mark_interrupted state.threads in
+      let expired = Oasis_thread.expire_open_approvals state.threads in
+      if interrupted + expired > 0 then
+        Oasis_thread.save state.threads ~path:(threads_file state);
       Oasis_notify.scan_open_gates ~config ~threads:state.threads;
       Oasis_judge.start state;
       Oasis_observe.start ~data_dir:config.Oasis_config.data_dir;
@@ -106,12 +109,22 @@ let start = fun ~config_path ?(config : Oasis_config.t option) ~port () ->
               ());
         }
       in
-      Oasis_net.Nomad.start_link
-        ~name:"oasis_gateway"
-        ~host:config.Oasis_config.server_host
-        ~port
-        ~acceptor_count:4
-        ~max_connections:256
-        ~trail:(build_trail state)
-        ~ws_callbacks
-        ()
+      (match
+         Oasis_net.Nomad.start_link
+           ~name:"oasis_gateway"
+           ~host:config.Oasis_config.server_host
+           ~port
+           ~acceptor_count:4
+           ~max_connections:256
+           ~trail:(build_trail state)
+           ~ws_callbacks
+           ()
+       with
+      | Error e -> Error e
+      | Ok pool ->
+          (* When the caller asked for port 0, record the bound port so an
+             agent's per-thread MCP config can point back at this gateway. *)
+          if config.Oasis_config.server_port <= 0 then
+            Sync.Atomic.set state.config
+              { config with Oasis_config.server_port = pool.port };
+          Ok pool)

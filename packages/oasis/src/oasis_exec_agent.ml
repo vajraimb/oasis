@@ -294,7 +294,7 @@ let place_agent = fun (state : state) ~request_id ?workspace ?requested ?worktre
                     ]);
               Ok agent))
 
-let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktree ?resume (state : state) (ctx : Trail.ctx) (body : Json.t) ~(category : string) ~(stream_requested : bool) ~(request_id : string) ->
+let handle_chat_agent = fun ?pinned ?prefer ?thread ?thread_id ?workspace ?workdir ?worktree ?resume (state : state) (ctx : Trail.ctx) (body : Json.t) ~(category : string) ~(stream_requested : bool) ~(request_id : string) ->
   audit_log state ~path:"/agent-path-enter" ~category ~goal:"-" ~stream_:stream_requested ~request_id ();
   let config = Sync.Atomic.get state.config in
   let model =
@@ -330,7 +330,14 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktre
     in
     match place_agent state ~request_id ?workspace ?requested:workdir ?worktree agent with
     | Error e -> Error e
-    | Ok agent -> Ok (agent, prompt)
+    | Ok agent ->
+        let agent =
+          match thread_id with
+          | Some id when not (String.is_empty id) ->
+              Oasis_approval.configure_agent config ~thread_id:id agent
+          | _ -> agent
+        in
+        Ok (agent, prompt)
   in
   audit_log
     state

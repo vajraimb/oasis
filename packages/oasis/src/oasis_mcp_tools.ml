@@ -691,6 +691,161 @@ let mcp_tool_ask_user = fun (state : state) (params : Json.t) ->
                 ("gate " ^ gate_id ^ " opened on thread " ^ thread_id
                 ^ " (asked by " ^ from_agent
                 ^ "). The user answers in the dashboard or the iOS app. If your process is still running, the answer also arrives in your inbox; otherwise Oasis resumes this thread with the same agent and session. End this turn unless you can continue without the answer.")))
+(** Claude Code's permission hook. The HTTP request blocks here until the
+    user decides or the configured window closes; the agent process is
+    waiting on the other side of the MCP call. *)
+let mcp_tool_approve = fun (state : state) ?(thread = "") ?(agent = "") (params : Json.t) ->
+  match mcp_get_str params "tool_name" with
+  | None -> Ok (Json.to_string (Json.obj [ ("behavior", Json.string "deny"); ("message", Json.string "missing tool_name") ]))
+  | Some tool ->
+      let input =
+        Json.get_field "input" params |> Option.unwrap_or ~default:(Json.obj [])
+      in
+      let config = Sync.Atomic.get state.config in
+      let thread_id =
+        match thread with
+        | t when not (String.is_empty t) -> (
+            match Oasis_thread.get state.threads t with
+            | Some _ -> Some t
+            | None -> None)
+        | _ ->
+            let by_agent =
+              if String.is_empty agent then None
+              else
+                Oasis_thread.find_active_for_agent state.threads ~agent
+                  ~within_ms:3_600_000
+            in
+            (match by_agent with
+            | Some th -> Some th.Oasis_thread.id
+            | None ->
+                ConcurrentHashMap.values state.threads
+                |> List.filter ~fn:Oasis_thread.has_running_turn
+                |> List.sort ~compare:(fun a b ->
+                       Int.compare b.Oasis_thread.updated_ms a.Oasis_thread.updated_ms)
+                |> List.head
+                |> Option.map ~fn:(fun th -> th.Oasis_thread.id))
+      in
+      (match thread_id with
+      | None ->
+          Ok
+            (Json.to_string
+               (Json.obj
+                  [
+                    ("behavior", Json.string "deny");
+                    ( "message",
+                      Json.string
+                        "没有活动对话，无法把批准请求交给用户；本次工具调用已拒绝" );
+                  ]))
+      | Some thread_id -> (
+          match Oasis_thread.get state.threads thread_id with
+          | None ->
+              Ok
+                (Json.to_string
+                   (Json.obj
+                      [
+                        ("behavior", Json.string "deny");
+                        ("message", Json.string "对话不存在，本次工具调用已拒绝");
+                      ]))
+          | Some th ->
+              let agent_name =
+                if not (String.is_empty agent) then agent
+                else
+                  match Oasis_thread.last_turn th with
+                  | Some x when not (String.is_empty x.Oasis_thread.executor) -> x.Oasis_thread.executor
+                  | _ -> "claude"
+              in
+              let request_id =
+                match Oasis_thread.last_turn th with
+                | Some x -> x.Oasis_thread.request_id
+                | None -> ""
+              in
+              let timeout_s = max 1 config.Oasis_config.approval.Oasis_config.approval_timeout_s in
+              let expires_ms = Oasis_signals.now_ms () + (timeout_s * 1000) in
+              let approval_id =
+                Oasis_thread.add_approval state.threads ~id:thread_id ~tool
+                  ~input:(Oasis_approval.input_json input)
+                  ~summary:(Oasis_approval.summary_of_input ~tool input)
+                  ~agent:agent_name ~request_id ~expires_ms
+              in
+              Oasis_thread.save state.threads ~path:(threads_file state);
+              (match Oasis_thread.get state.threads thread_id with
+              | Some th' -> (
+                  match Oasis_thread.find_approval th' ~approval_id with
+                  | Some a ->
+                      broadcast_event state ~type_:"approval_requested"
+                        ~request_id
+                        ~data:
+                          (Json.obj
+                            [
+                              ("thread", Json.string thread_id);
+                              ("approval", Oasis_thread.approval_json a);
+                              ("agent", Json.string agent_name);
+                            ])
+                  | None -> ())
+              | None -> ());
+              Oasis_notify.notify_needs_approval
+                ~config ~thread_id ~approval_id ~title:th.Oasis_thread.title
+                ~agent:agent_name ~tool ();
+              let allow_json =
+                Json.obj
+                  [
+                    ("behavior", Json.string "allow");
+                    ("updatedInput", input);
+                  ]
+              in
+              let deny_json reason =
+                Json.obj
+                  [
+                    ("behavior", Json.string "deny");
+                    ("message", Json.string reason);
+                  ]
+              in
+              let rec wait () =
+                match Oasis_thread.get state.threads thread_id with
+                | None -> deny_json "对话已删除，本次工具调用已拒绝"
+                | Some th -> (
+                    match Oasis_thread.find_approval th ~approval_id with
+                    | None -> deny_json "批准请求不存在，本次工具调用已拒绝"
+                    | Some a ->
+                        if not (String.equal a.Oasis_thread.status "open") then
+                          if String.equal a.Oasis_thread.status "allowed" then allow_json
+                          else
+                            let reason =
+                              if String.is_empty a.Oasis_thread.reason then
+                                if String.equal a.Oasis_thread.status "expired" then
+                                  "等待批准超时，本次工具调用已拒绝"
+                                else "用户拒绝了这次工具调用"
+                              else a.Oasis_thread.reason
+                            in
+                            deny_json reason
+                        else if Oasis_signals.now_ms () >= a.Oasis_thread.expires_ms then (
+                          let changed =
+                            Oasis_thread.expire_approval state.threads
+                              ~id:thread_id ~approval_id
+                              ~reason:
+                                ("等待批准超时（"
+                                ^ Int.to_string timeout_s
+                                ^ " 秒），本次工具调用已拒绝")
+                          in
+                          if changed then (
+                            Oasis_thread.save state.threads
+                              ~path:(threads_file state);
+                            broadcast_event state ~type_:"approval_expired"
+                              ~request_id
+                              ~data:
+                                (Json.obj
+                                  [
+                                    ("thread", Json.string thread_id);
+                                    ("approval", Json.string approval_id);
+                                  ]));
+                          wait ())
+                        else (
+                          sleep (Time.Duration.from_millis 200);
+                          wait ()))
+              in
+              Ok (Json.to_string (wait ())))
+      )
+
 let mcp_tool_status = fun (state : state) ->
   let config = Sync.Atomic.get state.config in
   let lines =
@@ -721,7 +876,7 @@ let mcp_tool_decisions = fun (state : state) (params : Json.t) ->
 
 (* ---------- MCP (Model Context Protocol) endpoint ---------- *)
 
-let mcp_execute_tool = fun (state : state) (params : Json.t) ->
+let mcp_execute_tool = fun (state : state) ?(thread = "") ?(agent = "") (params : Json.t) ->
   match mcp_get_str params "name" with
   | None -> Error "missing tool name"
   | Some name ->
@@ -741,6 +896,8 @@ let mcp_execute_tool = fun (state : state) (params : Json.t) ->
         mcp_tool_check_inbox state arguments
       else if String.equal name "oasis_ask_user" then
         mcp_tool_ask_user state arguments
+      else if String.equal name "oasis_approve" then
+        mcp_tool_approve state ~thread ~agent arguments
       else if String.equal name "oasis_status" then
         mcp_tool_status state
       else if String.equal name "oasis_decisions" then
@@ -801,7 +958,16 @@ let handle_mcp = fun (state : state) (ctx : Trail.ctx) ->
                 ctx
                 (wrap (Json.obj [ ("tools", Oasis_mcp.tools_list ()) ]))
             else if String.equal rpc.Oasis_mcp.method_ "tools/call" then (
-              match mcp_execute_tool state rpc.Oasis_mcp.params with
+              let header name =
+                get_header ctx name |> Option.map ~fn:String.trim
+                |> Option.unwrap_or ~default:""
+              in
+              match
+                mcp_execute_tool state
+                  ~thread:(header "x-oasis-thread")
+                  ~agent:(header "x-oasis-agent")
+                  rpc.Oasis_mcp.params
+              with
               | Ok text ->
                   Trail.json ctx (wrap (Oasis_mcp.call_result ~text ~is_error:false))
               | Error err ->

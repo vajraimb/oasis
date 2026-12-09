@@ -573,6 +573,53 @@ webhook_url = "ftp://example.com/hook"
           )
     )
 
+let test_config_approval = fun _ctx ->
+  let suffix = Int.to_string (Signals.now_ms ()) in
+  let name = "./.oasis-test-config-approval-" ^ suffix ^ ".toml" in
+  let path = Path.from_string name |> Result.unwrap in
+  let source =
+    {|
+[server]
+port = 8788
+
+[approval]
+enabled = true
+timeout_s = 45
+|}
+  in
+  match Fs.write source path with
+  | Error e -> Error ("write config failed: " ^ IO.error_message e)
+  | Ok () -> (
+      match Config.load name with
+      | Error e -> Error ("config load failed: " ^ e)
+      | Ok cfg ->
+          let _ = Fs.remove_file path in
+          Test.assert_equal ~expected:true ~actual:cfg.Config.approval.Config.approval_enabled;
+          Test.assert_equal ~expected:45 ~actual:cfg.Config.approval.Config.approval_timeout_s;
+          let bad_name = "./.oasis-test-config-approval-bad-" ^ suffix ^ ".toml" in
+          let bad_path = Path.from_string bad_name |> Result.unwrap in
+          let bad_source =
+            {|
+[approval]
+enabled = true
+timeout_s = 0
+|}
+          in
+          (
+            match Fs.write bad_source bad_path with
+            | Error e -> Error ("write bad config failed: " ^ IO.error_message e)
+            | Ok () -> (
+                let result = Config.load bad_name in
+                let _ = Fs.remove_file bad_path in
+                match result with
+                | Ok _ -> Error "approval.timeout_s = 0 was accepted"
+                | Error e ->
+                    Test.assert_equal ~expected:true
+                      ~actual:(String.contains e "approval.timeout_s");
+                    Ok ())
+          )
+    )
+
 let test_notify_dedup_and_payload = fun _ctx ->
   let thread_id = "__notify_test_" ^ Int.to_string (Signals.now_ms ()) in
   Test.assert_equal ~expected:true
@@ -605,6 +652,7 @@ let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
     data_dir = unique_dir "gw";
     auth_token_env = None;
     notify = { Config.default_notify with notify_enabled = false };
+    approval = Config.default_approval;
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
@@ -1776,6 +1824,77 @@ let test_adapter_capabilities = fun _ctx ->
   Test.assert_equal ~expected:true ~actual:wrapped.Adapter.capabilities.Adapter.quota_reset;
   Ok ()
 
+let test_agent_permission_tool_args = fun _ctx ->
+  let a =
+    mk_agent ~command:(fix "claude")
+      ~args:
+        [
+          "-p";
+          "--output-format";
+          "stream-json";
+          "--dangerously-skip-permissions";
+          "--permission-mode";
+          "bypassPermissions";
+          "{prompt}";
+        ]
+      "claude_approval"
+  in
+  let b =
+    Oasis.Agent.with_permission_tool a ~tool:"mcp__oasis__approve"
+      ~mcp_config:"/tmp/oasis-mcp.json"
+  in
+  Test.assert_equal
+    ~expected:
+      [
+        "-p";
+        "--output-format";
+        "stream-json";
+        "--permission-mode";
+        "default";
+        "--permission-prompt-tool";
+        "mcp__oasis__approve";
+        "--mcp-config";
+        "/tmp/oasis-mcp.json";
+        "{prompt}";
+      ]
+    ~actual:b.Oasis.Agent.args_template;
+  Ok ()
+
+let test_approval_mcp_config = fun _ctx ->
+  let dir = unique_dir "approval-mcp" in
+  let _ = Fs.create_dir_all (Path.from_string dir |> Result.unwrap) in
+  let config =
+    {
+      (mk_config ~accounts:[] ~kb:[] ~routes:[] ~max_fallback:0) with
+      Config.data_dir = dir;
+      Config.server_port = 9999;
+      Config.approval =
+        { Config.default_approval with approval_enabled = true };
+    }
+  in
+  let agent =
+    mk_agent ~command:(fix "claude") ~args:[ "{prompt}" ] "claude_approval"
+  in
+  let configured =
+    Oasis.Approval.configure_agent config ~thread_id:"th-mcp" agent
+  in
+  Test.assert_equal ~expected:true
+    ~actual:(List.any configured.Oasis.Agent.args_template ~fn:(String.equal "--mcp-config"));
+  Test.assert_equal ~expected:true
+    ~actual:(List.any configured.Oasis.Agent.args_template ~fn:(String.equal "mcp__oasis__approve"));
+  let path = dir ^ "/mcp/th-mcp.json" in
+  (match Fs.read_to_string (Path.from_string path |> Result.unwrap) with
+  | Error e -> Error ("read mcp config: " ^ IO.error_message e)
+  | Ok content ->
+      Test.assert_equal ~expected:true ~actual:(String.contains content "mcpServers");
+      Test.assert_equal ~expected:true ~actual:(String.contains content "th-mcp");
+      let rejected =
+        Oasis.Approval.configure_agent config ~thread_id:"../evil" agent
+      in
+      Test.assert_equal ~expected:false
+        ~actual:(List.any rejected.Oasis.Agent.args_template ~fn:(String.equal "--mcp-config"));
+      Ok ())
+
 let test_adapter_quota_reset = fun _ctx ->
   let day = Adapter.day_ms in
   let now = (Oasis.Signals.days_of_civil ~y:2026 ~m:12 ~d:9 * day) + (12 * Adapter.hour_ms) in
@@ -1871,7 +1990,7 @@ let test_thread_quota_resume_claim = fun _ctx ->
   Test.assert_equal ~expected:true
     ~actual:
       (match Oasis.Thread.get t "th-manual" with
-       | Some x -> Oasis.Thread.pending_quota_resume x ~now_ms:now
+       | Some x -> Oasis.Thread.pending_quota_resume x ~now_ms:(Signals.now_ms ())
        | None -> false);
   Ok ()
 
@@ -2274,6 +2393,7 @@ let mk_config_agents = fun ~accounts ~kb ~routes ~max_fallback ~agents ->
     data_dir = unique_dir "gw";
     auth_token_env = None;
     notify = { Config.default_notify with notify_enabled = false };
+    approval = Config.default_approval;
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
@@ -2707,6 +2827,168 @@ let test_gateway_inbox_mcp = fun _ctx ->
         )
       )
   )
+
+type Message.t += Approval_chat_done of (int * string, string) result
+
+let test_gateway_approval_mcp = fun _ctx ->
+  let agent =
+    {
+      (mk_agent ~command:(fix "agent_approve.sh") ~args:[ "{prompt}" ]
+         ~adapter:"claude" "claude_approval")
+      with
+      Agent.env_passthrough = [ "OASIS_TEST_PORT"; "OASIS_TEST_THREAD" ];
+    }
+  in
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ] ~agents:[ agent ]
+         ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:0)
+      with
+      Config.approval =
+        {
+          Config.default_approval with
+          approval_enabled = true;
+          approval_timeout_s = 10;
+        };
+    }
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw ->
+      let _ = Env.set ~var:"OASIS_TEST_PORT" ~value:(Int.to_string gw.port) in
+      let body =
+        Json.to_string
+          (Json.obj
+             [
+               ( "messages",
+                 Json.array
+                   [
+                     Json.obj
+                       [
+                         ("role", Json.string "user");
+                         ("content", Json.string "approval test");
+                       ];
+                   ] );
+             ])
+      in
+      let approval_id_for thread =
+        match gw_get ~port:gw.port ~path:"/api/needs" with
+        | Error _ -> None
+        | Ok (_, needs_body) -> (
+            match Json.from_string needs_body |> Result.to_option with
+            | None -> None
+            | Some j ->
+                let items =
+                  Json.get_field "items" j
+                  |> Option.and_then ~fn:Json.get_array
+                  |> Option.unwrap_or ~default:[]
+                in
+                let rec find = function
+                  | [] -> None
+                  | item :: rest ->
+                      let tid =
+                        Json.get_field "thread" item
+                        |> Option.and_then ~fn:Json.get_string
+                      in
+                      if tid = Some thread then
+                        Json.get_field "approval" item
+                        |> Option.and_then ~fn:(fun a -> Json.get_field "id" a)
+                        |> Option.and_then ~fn:Json.get_string
+                      else find rest
+                in
+                find items)
+      in
+      let rec wait_approval thread n =
+        if n <= 0 then Error "approval not visible in /api/needs"
+        else
+          match approval_id_for thread with
+          | Some id -> Ok id
+          | None ->
+              sleep (Time.Duration.from_millis 200);
+              wait_approval thread (n - 1)
+      in
+      let run_case ~thread ~decision ~reason =
+        let _ = Env.set ~var:"OASIS_TEST_THREAD" ~value:thread in
+        let headers =
+          [
+            ("X-Oasis-Thread", thread);
+            ("X-Oasis-Mode", "agent");
+            ("X-Oasis-Agent", "claude_approval");
+            ("Content-Type", "application/json");
+          ]
+        in
+        let me = self () in
+        ignore
+          (spawn (fun () ->
+               let r =
+                 gw_post ~port:gw.port ~path:"/v1/chat/completions"
+                   ~headers ~body
+               in
+               send me (Approval_chat_done r);
+               Ok ()));
+        match wait_approval thread 50 with
+        | Error e -> Error e
+        | Ok approval_id -> (
+            let decide_body =
+              Json.to_string
+                (Json.obj
+                   [
+                     ("thread", Json.string thread);
+                     ("approval", Json.string approval_id);
+                     ("decision", Json.string decision);
+                     ("reason", Json.string reason);
+                   ])
+            in
+            match
+              gw_post ~port:gw.port ~path:"/api/approval/decide"
+                ~headers:[ ("Content-Type", "application/json") ]
+                ~body:decide_body
+            with
+            | Error e -> Error ("decide: " ^ e)
+            | Ok (status, _) ->
+                Test.assert_equal ~expected:200 ~actual:status;
+                let chat =
+                  receive
+                    ~selector:(function
+                      | Approval_chat_done r -> Select r
+                      | _ -> Skip)
+                    ()
+                in
+                (match chat with
+                | Error e -> Error ("chat: " ^ e)
+                | Ok (chat_status, chat_body) ->
+                    Test.assert_equal ~expected:200 ~actual:chat_status;
+                    Test.assert_equal ~expected:true
+                      ~actual:(String.contains chat_body "behavior");
+                    Test.assert_equal ~expected:true
+                      ~actual:(String.contains chat_body decision);
+                    if String.equal decision "deny" then
+                      Test.assert_equal ~expected:true
+                        ~actual:(String.contains chat_body reason);
+                    let expected_status =
+                      if String.equal decision "allow" then "allowed"
+                      else "denied"
+                    in
+                    (match
+                       gw_get ~port:gw.port
+                         ~path:("/api/approvals?thread=" ^ thread)
+                     with
+                    | Error e -> Error e
+                    | Ok (_, audit_body) ->
+                        Test.assert_equal ~expected:true
+                          ~actual:
+                            (String.contains audit_body
+                               ("\"status\":\"" ^ expected_status ^ "\""));
+                        Ok ())))
+      in
+      (match
+         run_case ~thread:"th-approval-allow" ~decision:"allow"
+           ~reason:"test allow"
+       with
+      | Error e -> Error e
+      | Ok () ->
+          run_case ~thread:"th-approval-deny" ~decision:"deny"
+            ~reason:"test deny")
 
 let test_discover_scan_fixture = fun _ctx ->
   (* build a fake HOME with claude login state and one project session *)
@@ -5796,6 +6078,85 @@ let test_thread_state_machine = fun _ctx ->
   Test.assert_equal ~expected:"queued" ~actual:(state "th-queued");
   Ok ()
 
+let test_thread_approval_first_decision_wins = fun _ctx ->
+  let dir = unique_dir "thread-approval" in
+  let _ = Fs.create_dir_all (Path.from_string dir |> Result.unwrap) in
+  let t = Oasis.Thread.create () in
+  Oasis.Thread.ensure t ~id:"th-ap" ~title:"approval";
+  Oasis.Thread.append_turn t ~id:"th-ap"
+    {
+      Oasis.Thread.request_id = "req-ap";
+      prompt = "do it";
+      answer = "";
+      executor = "claude";
+      mode = "agent";
+      status = "running";
+      finished_ms = 0;
+      error = "";
+      quota_until_ms = 0;
+      quota_known = false;
+    };
+  let approval_id =
+    Oasis.Thread.add_approval t ~id:"th-ap" ~tool:"Bash"
+      ~input:{|{"command":"rm -rf /tmp/x"}|}
+      ~summary:"rm -rf /tmp/x" ~agent:"claude" ~request_id:"req-ap"
+      ~expires_ms:(Signals.now_ms () + 10_000)
+  in
+  let th0 = Oasis.Thread.get t "th-ap" |> Option.unwrap in
+  Test.assert_equal ~expected:"waiting_approval"
+    ~actual:(Oasis.Thread.state_of th0);
+  (match
+     Oasis.Thread.decide_approval t ~id:"th-ap" ~approval_id
+       ~decision:"allow" ~reason:"once" ~decided_by:"user"
+   with
+  | Oasis.Thread.Approval_decided a ->
+      Test.assert_equal ~expected:"allowed" ~actual:a.Oasis.Thread.status;
+      Test.assert_equal ~expected:"once" ~actual:a.Oasis.Thread.reason;
+      (
+        match
+          Oasis.Thread.decide_approval t ~id:"th-ap" ~approval_id
+            ~decision:"deny" ~reason:"late" ~decided_by:"user"
+        with
+        | Oasis.Thread.Approval_already_decided a2 ->
+            Test.assert_equal ~expected:"allowed" ~actual:a2.Oasis.Thread.status;
+            let th = Oasis.Thread.get t "th-ap" |> Option.unwrap in
+            Test.assert_equal ~expected:"running"
+              ~actual:(Oasis.Thread.state_of th);
+            Oasis.Thread.save t ~path:(dir ^ "/threads.json");
+            let loaded = Oasis.Thread.create () in
+            Oasis.Thread.load loaded ~path:(dir ^ "/threads.json");
+            let th2 = Oasis.Thread.get loaded "th-ap" |> Option.unwrap in
+            (match Oasis.Thread.find_approval th2 ~approval_id with
+            | Some a3 ->
+                Test.assert_equal ~expected:"allowed"
+                  ~actual:a3.Oasis.Thread.status;
+                Test.assert_equal ~expected:"once"
+                  ~actual:a3.Oasis.Thread.reason;
+                Ok ()
+            | None -> Error "approval did not persist")
+        | _ -> Error "second decision should not overwrite the first")
+  | _ -> Error "first decision was not stored")
+
+let test_thread_approval_expires_on_restart = fun _ctx ->
+  let t = Oasis.Thread.create () in
+  Oasis.Thread.ensure t ~id:"th-ap2" ~title:"approval expiry";
+  let approval_id =
+    Oasis.Thread.add_approval t ~id:"th-ap2" ~tool:"Write"
+      ~input:{|{"file_path":"/tmp/x"}|} ~summary:"/tmp/x" ~agent:"claude"
+      ~request_id:"req-ap2" ~expires_ms:(Signals.now_ms () + 10_000)
+  in
+  Test.assert_equal ~expected:"waiting_approval"
+    ~actual:(Oasis.Thread.state_of (Oasis.Thread.get t "th-ap2" |> Option.unwrap));
+  Test.assert_equal ~expected:1 ~actual:(Oasis.Thread.expire_open_approvals t);
+  let th = Oasis.Thread.get t "th-ap2" |> Option.unwrap in
+  Test.assert_equal ~expected:"idle" ~actual:(Oasis.Thread.state_of th);
+  (match Oasis.Thread.find_approval th ~approval_id with
+  | Some a ->
+      Test.assert_equal ~expected:"expired" ~actual:a.Oasis.Thread.status;
+      Test.assert_equal ~expected:"restart" ~actual:a.Oasis.Thread.decided_by;
+      Ok ()
+  | None -> Error "approval disappeared")
+
 let test_thread_history_oldest_first = fun _ctx ->
   let turn prompt =
     {
@@ -5812,7 +6173,7 @@ let test_thread_history_oldest_first = fun _ctx ->
     }
   in
   let th : Oasis.Thread.thread =
-    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; gates = []; queue = []; races = [] }
+    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; approvals = []; gates = []; queue = []; races = [] }
   in
   let contents =
     Oasis.Thread.history_messages th
@@ -6817,6 +7178,7 @@ let tests =
     case "kb: cost estimate and context checks" test_kb_cost_and_context;
     case "config: TOML parse" test_config_toml_parse;
     case "config: notify defaults and overrides" test_config_notify;
+    case "config: approval defaults and overrides" test_config_approval;
     case "notify: dedup and webhook payload" test_notify_dedup_and_payload;
     case "config: enabled=false parses as disabled" test_config_enabled_false_parses;
     case ~size:Test.Large "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
@@ -6840,6 +7202,8 @@ let tests =
     case "thread: quota resume claimed once" test_thread_quota_resume_claim;
     case ~size:Test.Large "gateway: agent quota parks and resumes" test_gateway_agent_quota_parks_and_resumes;
     case "agent: args template" test_agent_build_args;
+    case "agent: permission tool replaces bypass flags" test_agent_permission_tool_args;
+    case "agent: approval mcp config is per-thread" test_approval_mcp_config;
     case "agent: codex resume keeps exec flags" test_codex_resume_args;
     case "agent: deepseek resume follows the profile" test_dsh_resume_args;
     case "agent: pie stream-json, exit codes and resume" test_pie_stream_and_resume;
@@ -6875,6 +7239,8 @@ let tests =
     case "thread: gate first answer wins" test_thread_gate_first_answer_wins;
     case "thread: queue fifo and persistence" test_thread_queue_fifo_and_persist;
     case "thread: unified task states" test_thread_state_machine;
+    case "thread: approval first decision wins" test_thread_approval_first_decision_wins;
+    case "thread: approvals expire on restart" test_thread_approval_expires_on_restart;
     case ~size:Test.Large "gateway: follow-up queues while a turn runs" test_gateway_queue_while_running;
     case ~size:Test.Large "gateway: durable gate resumes the same agent" test_gateway_durable_gate_resumes_agent;
     case ~size:Test.Large "gateway: gate answer reaches a running turn" test_gateway_gate_answer_during_running_turn;
@@ -6915,6 +7281,7 @@ let tests =
     case "activity: scan fixture" test_activity_scan_fixture;
     case "activity: local agents" test_activity_scan_local_agents;
     case ~size:Test.Large "gateway: inbox MCP roundtrip" test_gateway_inbox_mcp;
+    case ~size:Test.Large "gateway: MCP approval allows and denies" test_gateway_approval_mcp;
     case ~size:Test.Large "agent: HOME env injection" test_agent_home_env_injection;
     case ~size:Test.Large "gateway: agent async task + poll" test_gateway_agent_async_task;
     case ~size:Test.Large "real: DeepSeek non-stream roundtrip (needs ./.ds-key)" test_deepseek_real_roundtrip;

@@ -35,6 +35,7 @@ module Upstream = Oasis_upstream
 module Quality = Oasis_quality
 module Judge = Oasis_judge
 module Thread = Oasis_thread
+module Approval = Oasis_approval
 module Queue = Oasis_queue
 module Workspace = Oasis_workspace
 module Git = Oasis_git

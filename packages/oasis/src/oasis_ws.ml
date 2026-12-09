@@ -66,6 +66,10 @@ let track_thread = fun (state : state) ~type_ ~request_id (data : Json.t) ->
               quota_until_ms = t.Oasis_feed.quota_until_ms;
               quota_known = t.Oasis_feed.quota_known;
             };
+          ignore
+            (Oasis_thread.cancel_open_approvals state.threads
+               ~id:t.Oasis_feed.thread
+               ~reason:"这一轮已经结束，批准请求失效");
           save ())
   | "attempt_started" -> (
       (* who is running it, so a follow-up after an interruption goes back

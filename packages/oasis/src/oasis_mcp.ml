@@ -282,6 +282,25 @@ let tools_list = fun () ->
               ("type", Json.string "object");
               ("properties", Json.obj []);
             ]);
+      tool
+        ~name:"oasis_approve"
+        ~description:
+          "Permission gate for Claude Code's --permission-prompt-tool. Blocks until the user allows or denies the tool call, then returns {behavior: \"allow\"|\"deny\", ...}. Not for agents to call directly."
+        ~input_schema:
+          (Json.obj
+            [
+              ("type", Json.string "object");
+              (
+                "properties",
+                Json.obj
+                  [
+                    ("tool_name", str_prop ~required:true ~description:"The tool Claude wants to use, e.g. Bash.");
+                    ("input", Json.obj [ ("type", Json.string "object"); ("description", Json.string "The tool's arguments.") ]);
+                    ("tool_use_id", str_prop ~required:false ~description:"Claude's tool-use id (for audit only).");
+                  ]
+              );
+              ("required", Json.array [ Json.string "tool_name" ]);
+            ]);
     ]
 
 (** Build a tools/call result payload from plain text. *)

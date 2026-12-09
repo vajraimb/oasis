@@ -147,9 +147,9 @@ body.resizing{cursor:col-resize;user-select:none}
 .dtabs{flex:none;display:flex;gap:2px;padding:0 14px;border-bottom:1px solid var(--line);height:36px;align-items:flex-end}
 .dtab{background:none;border:0;padding:7px 10px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
 .dtab.on{color:var(--text);border-bottom-color:var(--accent)}
-.st.waiting_input,.st.queued{color:var(--warn,#d29922)}
+.st.waiting_input,.st.queued,.st.waiting_approval{color:var(--warn,#d29922)}
 .st.done{color:var(--ok)}
-.pill.waiting_input{background:rgba(210,153,34,.16);color:var(--warn,#d29922)}
+.pill.waiting_input,.pill.waiting_approval{background:rgba(210,153,34,.16);color:var(--warn,#d29922)}
 .pill.queued{background:rgba(139,148,158,.14);color:var(--muted)}
 .pill.done{background:rgba(63,185,80,.14);color:var(--ok)}
 .needs{margin:8px;border:1px solid rgba(210,153,34,.45);border-radius:8px;background:rgba(210,153,34,.06);overflow:hidden}
@@ -167,6 +167,7 @@ body.resizing{cursor:col-resize;user-select:none}
 .gateopts button{background:var(--panel2);border:1px solid var(--line2);border-radius:12px;color:var(--text);padding:2px 9px;cursor:pointer;font-size:11.5px}
 .gateopts button:hover{border-color:var(--accent)}
 .gatebox .gbar{display:flex;gap:7px;margin-top:7px;align-items:center}
+.gatebox .gpre{margin:0;padding:7px 9px;background:var(--bg);border:1px solid var(--line);border-radius:6px;white-space:pre-wrap;word-break:break-all;font-size:11.5px;line-height:1.5;color:var(--text);max-height:220px;overflow:auto}
 .qlist{margin:8px 14px 0;font-size:11.5px;color:var(--dim)}
 .qlist .qi{display:flex;gap:7px;align-items:center;padding:3px 0;border-top:1px solid var(--line)}
 .qlist .qi .qt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
@@ -864,17 +865,20 @@ function statusGlyph(st) {
   return st === 'ok' ? '✓' : st === 'cancelled' ? '■' : st === 'interrupted' ? '⏸' : st === 'idle' ? '·' : '✗';
 }
 function visibleTasks() {
-  if (S.filter === 'needs') return rowsAll().filter(r => r.status === 'waiting_input' || r.needs > 0);
+  if (S.filter === 'needs') return rowsAll().filter(r => r.status === 'waiting_input' || r.status === 'waiting_approval' || r.needs > 0);
   return rowsAll().filter(r => S.filter === 'all' || r.status === S.filter || (S.filter === 'running' && r.status === 'queued'));
 }
 function needsHtml() {
   if (!S.needs.length) return '';
   const cards = S.needs.map(n => {
     const g = n.gate || {};
+    const a = n.approval || {};
+    const approval = !!n.approval;
+    const text = approval ? ('请求批准：' + (a.tool || '') + (a.summary ? ' · ' + a.summary : '')) : (g.question || '');
     return '<div class="nc" data-need="' + esc(n.thread) + '"><div class="nm">' + esc(n.title || '') + (n.queued ? ' · 排队 ' + n.queued : '') + '</div>' +
-      '<div class="nq">' + esc(g.question || '') + '</div><span class="more">打开并回答 →</span></div>';
+      '<div class="nq">' + esc(text) + '</div><span class="more">' + (approval ? '打开并批准 →' : '打开并回答 →') + '</span></div>';
   }).join('');
-  return '<div class="needs"><div class="nh"><b>' + S.needs.length + ' 个需要你</b><span class="dim">agent 在等你回答；回答后会接着原来的会话跑</span></div>' + cards + '</div>';
+  return '<div class="needs"><div class="nh"><b>' + S.needs.length + ' 个需要你</b><span class="dim">agent 在等你回答或批准；处理后会接着原来的会话跑</span></div>' + cards + '</div>';
 }
 function renderList() {
   const box = $('tasks');
@@ -891,7 +895,7 @@ function renderList() {
     return '<div class="task' + (r.key === S.selKey ? ' sel' : '') + '" data-k="' + esc(r.key) + '">' +
       '<div class="st ' + r.status + '">' + statusGlyph(r.status) + '</div>' +
       '<div class="t"><span class="tt">' + (esc(r.title) || '<span class="dim">（无标题）</span>') + '</span>' +
-      (r.needs ? '<span class="pill waiting_input">需要你</span>' : '') +
+      (r.status === 'waiting_approval' ? '<span class="pill waiting_approval">待批准</span>' : r.needs ? '<span class="pill waiting_input">需要你</span>' : '') +
       (r.queued ? '<span class="nturn">排队 ' + r.queued + '</span>' : '') +
       (r.external ? '' : '<button type="button" class="xdel" data-k="' + esc(r.key) + '" title="删除这条任务，保留产出文件">×</button>') + '</div>' +
       '<div class="m">' + m + (r.n > 1 ? '<span class="nturn">' + r.n + ' 轮</span>' : '') + '<span>' + esc(where) + '</span><span>' + fmtDur(r.dur) + '</span>' +
@@ -991,7 +995,7 @@ function renderFiles() {
 async function loadThread() {
   if (!S.selThread) { S.thread = null; return; }
   try {
-    const sig = th => th ? (th.gates || []).map(g => g.id + ':' + g.status).join('|') + '|' + (th.queue || []).length : '';
+    const sig = th => th ? (th.gates || []).map(g => g.id + ':' + g.status).join('|') + '|' + (th.approvals || []).map(a => a.id + ':' + a.status).join('|') + '|' + (th.queue || []).length : '';
     const before = sig(S.thread);
     const r = await fetch('/api/thread?id=' + encodeURIComponent(S.selThread));
     S.thread = r.ok ? await r.json() : null;
@@ -999,7 +1003,7 @@ async function loadThread() {
     if (S.raceSel && !S.races.some(x => x.id === S.raceSel)) S.raceSel = null;
     if (!S.raceSel && S.races.length) S.raceSel = S.races[S.races.length - 1].id;
     if (S.raceSeat && !(S.races.find(x => x.id === S.raceSel) || { seats: [] }).seats.some(s => s.seat === S.raceSeat)) S.raceSeat = null;
-    const needs = !!(S.thread && ((S.thread.gates || []).some(g => g.status === 'open') || (S.thread.queue || []).length));
+    const needs = !!(S.thread && ((S.thread.gates || []).some(g => g.status === 'open') || (S.thread.approvals || []).some(a => a.status === 'open') || (S.thread.queue || []).length));
     if (S.detailTab === 'conv' || S.detailTab === 'diff' || S.detailTab === 'race' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
   } catch (e) {}
 }
@@ -1300,10 +1304,12 @@ function syncFollow() {
   const row = threadRow(id);
   const th = S.thread;
   const gate = th && th.gates ? th.gates.find(g => g.status === 'open') : null;
+  const approval = th && th.approvals ? th.approvals.find(a => a.status === 'open') : null;
   const running = !!(row && (row.status === 'running' || row.status === 'queued'));
   $('follow-go').disabled = false;
   const who = row && row.executor ? row.executor : '';
-  $('follow-hint').textContent = gate ? 'agent 在等你回答上面的问题；也可以先发一条消息，它会排队等这轮结束' :
+  $('follow-hint').textContent = approval ? 'agent 在等你批准上面的操作；批准或拒绝后这一轮继续' :
+    gate ? 'agent 在等你回答上面的问题；也可以先发一条消息，它会排队等这轮结束' :
     running ? '当前轮还在跑：发送会排队，等它结束后自动执行' :
     row && row.mode === 'agent' ? '继续交给 agent ' + who + '：续接它自己的会话，它记得之前做过什么' :
     row && row.mode === 'committee' ? '继续由同一组委员会成员作答，带上前面的对话' :
@@ -1397,6 +1403,37 @@ function gateBanner(th) {
     '<button class="sbtn" id="gate-cancel" data-gate="' + esc(g.id) + '">忽略这个问题</button>' +
     '<span class="dim">首个回答生效；有 CLI 会话就续接，否则带上 transcript</span></div></div>';
 }
+function openApprovalOf(th) {
+  return th && th.approvals ? th.approvals.find(a => a.status === 'open') : null;
+}
+function approvalBanner(th) {
+  const a = openApprovalOf(th);
+  if (!a) return '';
+  const detail = a.summary || a.input || '';
+  return '<div class="gatebox" data-approval="' + esc(a.id) + '">' +
+    '<div class="gh">需要你批准 · ' + esc(a.agent || 'agent') + '</div>' +
+    '<div class="gq"><b class="mono">' + esc(a.tool || '') + '</b>' +
+    (detail ? '<pre class="gpre">' + esc(detail) + '</pre>' : '') + '</div>' +
+    '<textarea id="approval-reason" rows="2" placeholder="拒绝原因（可选，会写进审计）"></textarea>' +
+    '<div class="gbar"><button class="sbtn" id="approval-allow" data-approval="' + esc(a.id) + '">允许一次</button>' +
+    '<button class="sbtn" id="approval-deny" data-approval="' + esc(a.id) + '">拒绝</button>' +
+    '<span class="dim">只对这一次工具调用生效；超时会自动拒绝</span></div></div>';
+}
+async function decideApproval(approvalId, decision) {
+  const ta = $('approval-reason');
+  const reason = ta ? ta.value.trim() : '';
+  try {
+    const r = await fetch('/api/approval/decide', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, approval: approvalId, decision, reason }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '提交失败'); return; }
+    toast(decision === 'allow' ? '已允许，agent 继续' : '已拒绝，agent 收到原因');
+    S.dirtyList = true;
+    await loadThread();
+    renderDetail(false);
+    setTimeout(() => loadDetail(false), 350);
+  } catch (e) { toast('提交失败'); }
+}
 function queueHtml(th) {
   const q = th && th.queue ? th.queue : [];
   if (!q.length) return '';
@@ -1450,6 +1487,8 @@ function wireGateControls(box) {
   });
   if ($('gate-send')) $('gate-send').onclick = () => answerGate($('gate-send').dataset.gate);
   if ($('gate-cancel')) $('gate-cancel').onclick = () => cancelGate($('gate-cancel').dataset.gate);
+  if ($('approval-allow')) $('approval-allow').onclick = () => decideApproval($('approval-allow').dataset.approval, 'allow');
+  if ($('approval-deny')) $('approval-deny').onclick = () => decideApproval($('approval-deny').dataset.approval, 'deny');
   box.querySelectorAll('[data-qrm]').forEach(b => b.onclick = () => removeQueued(b.dataset.qrm));
 }
 function renderDetail(scrollEnd) {
@@ -1481,7 +1520,7 @@ function renderDetail(scrollEnd) {
     box.innerHTML = '<div class="dhead"><div class="dtitle">' + esc(th ? th.title : '加载…') + '</div><div class="chips"><span>历史对话（网关重启前的记录，执行过程未保存）</span>' +
       (th ? '<span><b>' + th.turns.length + '</b> 轮</span>' : '') + '<span class="mono dim">' + esc(S.selThread) + '</span>' +
       '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' + tabs +
-      gateBanner(th) + queueHtml(th) +
+      approvalBanner(th) + gateBanner(th) + queueHtml(th) +
       '<div class="scroll">' + (onRace ? renderRace() : onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
     $('del-btn').onclick = deleteSel;
     if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
@@ -1550,7 +1589,7 @@ function renderDetail(scrollEnd) {
       (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') +
       (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') +
       (hasRace ? '<button class="dtab' + (S.detailTab === 'race' ? ' on' : '') + '" data-t="race">对比</button>' : '') + '</div>' +
-    gateBanner(S.thread) + queueHtml(S.thread) +
+    approvalBanner(S.thread) + gateBanner(S.thread) + queueHtml(S.thread) +
     '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'race' ? renderRace() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
   if ($('route-tog')) $('route-tog').onclick = toggleRoute;
   if ($('del-btn')) $('del-btn').onclick = deleteSel;
@@ -1862,7 +1901,7 @@ function connectWs() {
         S.dirtyList = true;
         return;
       }
-      if (j.event === 'needs_input' || j.event === 'gate_answered' || j.event === 'gate_cancelled' || j.event === 'thread_queued' || j.event === 'thread_queue_changed') {
+      if (j.event === 'needs_input' || j.event === 'gate_answered' || j.event === 'gate_cancelled' || j.event === 'approval_requested' || j.event === 'approval_decided' || j.event === 'approval_expired' || j.event === 'thread_queued' || j.event === 'thread_queue_changed') {
         S.dirtyList = true;
         const tid = j.data && j.data.thread;
         if (tid && tid === S.selThread) setTimeout(loadThread, 200);

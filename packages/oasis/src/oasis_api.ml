@@ -680,13 +680,14 @@ let handle_resolve_reviews = fun (state : state) (ctx : Trail.ctx) ->
             ("reviews", match th with Some x -> Oasis_thread.reviews_json x | None -> Json.array []);
           ])
 
-(** GET /api/needs: open gates across all threads, newest first. This is the
-    dashboard / iOS "Needs You" feed; queued messages are reported alongside
-    the gate so the user knows work is waiting too. *)
+(** GET /api/needs: open gates and pending approvals across all threads,
+    newest first. This is the dashboard / iOS "Needs You" feed; queued
+    messages are reported alongside so the user knows work is waiting too. *)
 let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
   let items =
     ConcurrentHashMap.values state.threads
-    |> List.filter ~fn:Oasis_thread.has_open_gate
+    |> List.filter ~fn:(fun th ->
+           Oasis_thread.has_open_gate th || Oasis_thread.has_open_approval th)
     |> List.sort ~compare:(fun a b ->
            Int.compare b.Oasis_thread.updated_ms a.Oasis_thread.updated_ms)
     |> List.map ~fn:(fun th ->
@@ -695,6 +696,11 @@ let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
              | g :: _ -> Oasis_thread.gate_json g
              | [] -> Json.null
            in
+           let approval =
+             match Oasis_thread.pending_approval th with
+             | Some a -> Oasis_thread.approval_json a
+             | None -> Json.null
+           in
            Json.obj
              [
                ("thread", Json.string th.Oasis_thread.id);
@@ -702,6 +708,7 @@ let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
                ("state", Json.string (Oasis_thread.state_of th));
                ("updated_ms", Json.int th.Oasis_thread.updated_ms);
                ("gate", gate);
+               ("approval", approval);
                ("queued", Json.int (Oasis_thread.queue_len th));
              ])
   in
@@ -866,6 +873,108 @@ let handle_gate_cancel = fun (state : state) (ctx : Trail.ctx) ->
               ]);
         Trail.json ctx
           (Json.obj [ ("ok", Json.bool true); ("thread", Json.string thread_id) ]))
+
+(** POST /api/approval/decide {"thread", "approval", "decision": "allow" |
+    "deny", "reason"}: first decision wins. The blocked MCP call sees it
+    within one poll interval and returns allow/deny to Claude. *)
+let handle_approval_decide = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let str k =
+    Json.get_field k body |> Option.and_then ~fn:Json.get_string
+    |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+  in
+  let thread_id = str "thread" and approval_id = str "approval" in
+  let decision = String.lowercase_ascii (str "decision") in
+  let reason = str "reason" in
+  if String.is_empty thread_id || String.is_empty approval_id then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "缺少 thread 或 approval") ])
+  else if not (String.equal decision "allow" || String.equal decision "deny") then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "decision 必须是 allow 或 deny") ])
+  else
+    match Oasis_thread.get state.threads thread_id with
+    | None ->
+        Trail.json ~status:Net.Http.Status.NotFound ctx
+          (Json.obj [ ("error", Json.string "没有这个对话") ])
+    | Some _ -> (
+        match
+          Oasis_thread.decide_approval state.threads ~id:thread_id
+            ~approval_id ~decision ~reason ~decided_by:"user"
+        with
+        | Oasis_thread.Approval_missing ->
+            Trail.json ~status:Net.Http.Status.NotFound ctx
+              (Json.obj [ ("error", Json.string "没有这个批准请求") ])
+        | Oasis_thread.Approval_already_decided a ->
+            Trail.json ~status:Net.Http.Status.Conflict ctx
+              (Json.obj
+                [
+                  ("error", Json.string "这个批准请求已经有结果，首个决定生效");
+                  ("status", Json.string a.Oasis_thread.status);
+                  ("reason", Json.string a.Oasis_thread.reason);
+                  ("decided_ms", Json.int a.Oasis_thread.decided_ms);
+                ])
+        | Oasis_thread.Approval_decided a ->
+            Oasis_thread.save state.threads ~path:(threads_file state);
+            broadcast_event state ~type_:"approval_decided"
+              ~request_id:a.Oasis_thread.request_id
+              ~data:
+                (Json.obj
+                  [
+                    ("thread", Json.string thread_id);
+                    ("approval", Oasis_thread.approval_json a);
+                    ("decision", Json.string decision);
+                    ("reason", Json.string a.Oasis_thread.reason);
+                  ]);
+            Trail.json ctx
+              (Json.obj
+                [
+                  ("ok", Json.bool true);
+                  ("thread", Json.string thread_id);
+                  ("approval", Json.string approval_id);
+                  ("decision", Json.string decision);
+                  ("status", Json.string a.Oasis_thread.status);
+                  ("reason", Json.string a.Oasis_thread.reason);
+                ]))
+
+(** GET /api/approvals?thread=&limit=: the approval audit trail. Decisions
+    stay on the thread in threads.json; this flattens them for the dashboard
+    and the iOS app. *)
+let handle_list_approvals = fun (state : state) (ctx : Trail.ctx) ->
+  let limit =
+    query_param ctx "limit" |> Option.and_then ~fn:Int.from_string_opt
+    |> Option.unwrap_or ~default:50 |> max 1 |> min 200
+  in
+  let thread_filter = query_param ctx "thread" in
+  let threads =
+    match thread_filter with
+    | Some id -> (
+        match Oasis_thread.get state.threads id with
+        | Some th -> [ th ]
+        | None -> [])
+    | None -> ConcurrentHashMap.values state.threads
+  in
+  let rows : (string * Oasis_thread.approval) list =
+    List.concat
+      (List.map threads ~fn:(fun (th : Oasis_thread.thread) ->
+           List.map th.Oasis_thread.approvals ~fn:(fun (a : Oasis_thread.approval) ->
+               (th.Oasis_thread.id, a))))
+    |> List.sort ~compare:(fun ((_, a) : string * Oasis_thread.approval) ((_, b) : string * Oasis_thread.approval) ->
+           Int.compare b.Oasis_thread.created_ms a.Oasis_thread.created_ms)
+    |> List.take ~len:limit
+  in
+  Trail.json ctx
+    (Json.obj
+      [
+        ( "approvals",
+          Json.array
+            (List.map rows ~fn:(fun (thread_id, a) ->
+                 Json.obj
+                   [
+                     ("thread", Json.string thread_id);
+                     ("approval", Oasis_thread.approval_json a);
+                   ])) );
+      ])
 
 (** GET /api/thread/queue?thread=: follow-ups waiting for a free turn. *)
 let handle_thread_queue = fun (state : state) (ctx : Trail.ctx) ->
