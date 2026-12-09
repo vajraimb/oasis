@@ -6454,7 +6454,7 @@ let tests =
     case "kb: cost estimate and context checks" test_kb_cost_and_context;
     case "config: TOML parse" test_config_toml_parse;
     case "config: enabled=false parses as disabled" test_config_enabled_false_parses;
-    case "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
+    case ~size:Test.Large "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
     case "thread: legacy workspace_for keeps the CLI session directory" test_thread_workspace_for_legacy;
     case "agent: local silence timeout stays 600s" test_agent_silence_is_six_hundred;
     case "router: category order and fallback chain" test_router_category_order_and_fallback;
@@ -6500,9 +6500,9 @@ let tests =
     case "upstream: max_tokens only when the client sets it" test_upstream_body_max_tokens_passthrough;
     case "quality: ratings blend into fit" test_quality_blend;
     case "committee: members and feed events" test_committee_members_and_feed;
-    case "gateway: committee answers and synthesis" test_gateway_committee;
-    case "gateway: committee can include an agent" test_gateway_committee_includes_agent;
-    case "gateway: committee uses the requested workdir" test_committee_uses_requested_workdir;
+    case ~size:Test.Large "gateway: committee answers and synthesis" test_gateway_committee;
+    case ~size:Test.Large "gateway: committee can include an agent" test_gateway_committee_includes_agent;
+    case ~size:Test.Large "gateway: committee uses the requested workdir" test_committee_uses_requested_workdir;
     case ~size:Test.Large "gateway: committee drops a seat that misses its deadline" test_gateway_committee_seat_timeout;
     case "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
     case ~size:Test.Large "agent: tree dies with the gateway" test_agent_dies_with_gateway;
