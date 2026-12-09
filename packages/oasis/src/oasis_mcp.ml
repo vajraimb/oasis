@@ -219,7 +219,7 @@ let tools_list = fun () ->
       tool
         ~name:"oasis_ask_user"
         ~description:
-          "Ask the user a question through Oasis; the question lands in the user's queue (visible in the dashboard) and the answer comes back via oasis_check_inbox for the asking agent."
+          "Ask the user a question through Oasis. With an active thread this opens a durable gate: the question survives restarts, the first answer wins, and the answer either reaches a live agent's inbox or resumes the same thread, worktree and CLI session. Visible in the dashboard and the iOS app."
         ~input_schema:
           (Json.obj
             [
@@ -230,6 +230,17 @@ let tools_list = fun () ->
                   [
                     ("from_agent", str_prop ~required:true ~description:"The agent asking (its own name).");
                     ("question", str_prop ~required:true ~description:"The question for the user.");
+                    (
+                      "options",
+                      Json.obj
+                        [
+                          ("type", Json.string "array");
+                          ("items", Json.obj [ ("type", Json.string "string") ]);
+                          ("description", Json.string "Optional suggested answers (at most 8).");
+                        ]
+                    );
+                    ("thread", str_prop ~required:false ~description:"Optional thread id; inferred from the agent's active or recent turn when omitted.");
+                    ("request_id", str_prop ~required:false ~description:"Optional request id of the turn that asked.");
                   ]
               );
               ("required", Json.array [ Json.string "from_agent"; Json.string "question" ]);

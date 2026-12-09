@@ -570,6 +570,223 @@ let handle_resolve_reviews = fun (state : state) (ctx : Trail.ctx) ->
             ("reviews", match th with Some x -> Oasis_thread.reviews_json x | None -> Json.array []);
           ])
 
+(** GET /api/needs: open gates across all threads, newest first. This is the
+    dashboard / iOS "Needs You" feed; queued messages are reported alongside
+    the gate so the user knows work is waiting too. *)
+let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
+  let items =
+    ConcurrentHashMap.values state.threads
+    |> List.filter ~fn:Oasis_thread.has_open_gate
+    |> List.sort ~compare:(fun a b ->
+           Int.compare b.Oasis_thread.updated_ms a.Oasis_thread.updated_ms)
+    |> List.map ~fn:(fun th ->
+           let gate =
+             match Oasis_thread.open_gates th with
+             | g :: _ -> Oasis_thread.gate_json g
+             | [] -> Json.null
+           in
+           Json.obj
+             [
+               ("thread", Json.string th.Oasis_thread.id);
+               ("title", Json.string th.Oasis_thread.title);
+               ("state", Json.string (Oasis_thread.state_of th));
+               ("updated_ms", Json.int th.Oasis_thread.updated_ms);
+               ("gate", gate);
+               ("queued", Json.int (Oasis_thread.queue_len th));
+             ])
+  in
+  Trail.json ctx
+    (Json.obj
+      [
+        ("count", Json.int (List.length items));
+        ("items", Json.array items);
+      ])
+
+(** POST /api/gate/answer {"thread", "gate", "answer"}: first answer wins.
+    A live turn gets the answer in its inbox; a finished turn is resumed on
+    the same thread, worktree and CLI session. *)
+let handle_gate_answer = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let str k =
+    Json.get_field k body |> Option.and_then ~fn:Json.get_string
+    |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+  in
+  let thread_id = str "thread" and gate_id = str "gate" in
+  let answer = str "answer" in
+  if String.is_empty thread_id || String.is_empty gate_id then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "缺少 thread 或 gate") ])
+  else if String.is_empty answer then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "回答不能为空") ])
+  else
+    match Oasis_thread.get state.threads thread_id with
+    | None ->
+        Trail.json ~status:Net.Http.Status.NotFound ctx
+          (Json.obj [ ("error", Json.string "没有这个对话") ])
+    | Some _ -> (
+        match
+          Oasis_thread.answer_gate state.threads ~id:thread_id ~gate_id
+            ~answer:(Oasis_steps.clip answer 8000)
+        with
+        | Oasis_thread.Gate_missing ->
+            Trail.json ~status:Net.Http.Status.NotFound ctx
+              (Json.obj [ ("error", Json.string "没有这个 gate") ])
+        | Oasis_thread.Gate_already_answered g ->
+            let msg =
+              if String.equal g.Oasis_thread.status "cancelled" then
+                "这个问题已经被忽略"
+              else "这个问题已经回答过，首个回答生效"
+            in
+            Trail.json ~status:Net.Http.Status.Conflict ctx
+              (Json.obj
+                [
+                  ("error", Json.string msg);
+                  ("status", Json.string g.Oasis_thread.status);
+                  ("answer", Json.string g.Oasis_thread.answer);
+                  ("answered_ms", Json.int g.Oasis_thread.answered_ms);
+                ])
+        | Oasis_thread.Gate_answered g ->
+            Oasis_thread.save state.threads ~path:(threads_file state);
+            let running =
+              Oasis_thread.get state.threads thread_id
+              |> Option.map ~fn:Oasis_thread.has_running_turn
+              |> Option.unwrap_or ~default:false
+            in
+            let delivered =
+              if running && not (String.is_empty g.Oasis_thread.asked_by) then
+                match
+                  Oasis_inbox.deliver state.inbox ~from:"user"
+                    ~to_agent:g.Oasis_thread.asked_by
+                    ~text:("[Oasis gate " ^ gate_id ^ "] 用户回答：\n" ^ answer)
+                with
+                | Ok _ -> true
+                | Error _ -> false
+              else false
+            in
+            broadcast_event state ~type_:"gate_answered"
+              ~request_id:g.Oasis_thread.request_id
+              ~data:
+                (Json.obj
+                  [
+                    ("thread", Json.string thread_id);
+                    ("gate", Oasis_thread.gate_json g);
+                    ("delivered", Json.bool delivered);
+                    ("running", Json.bool running);
+                  ]);
+            if running then
+              Trail.json ~status:(Net.Http.Status.from_int 202) ctx
+                (Json.obj
+                  [
+                    ("ok", Json.bool true);
+                    ("thread", Json.string thread_id);
+                    ("gate", Json.string gate_id);
+                    ("resumed", Json.bool false);
+                    ("delivered", Json.bool delivered);
+                    (
+                      "message",
+                      Json.string
+                        "已回答。当前轮还在跑，回答已送进 agent 的收件箱；如果它没读到，这一轮结束后 Oasis 会接着这个会话继续。"
+                    );
+                  ])
+            else (
+              Oasis_queue.resume_gate state ~thread_id ~gate_id;
+              Trail.json ~status:(Net.Http.Status.from_int 202) ctx
+                (Json.obj
+                  [
+                    ("ok", Json.bool true);
+                    ("thread", Json.string thread_id);
+                    ("gate", Json.string gate_id);
+                    ("resumed", Json.bool true);
+                    ("delivered", Json.bool false);
+                    ("agent", Json.string g.Oasis_thread.asked_by);
+                    (
+                      "message",
+                      Json.string
+                        "已回答。这个对话会在同一个 worktree 和 CLI 会话里继续。"
+                    );
+                  ])))
+
+(** POST /api/gate/cancel {"thread", "gate"}: dismisses a question without
+    answering it. *)
+let handle_gate_cancel = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let str k =
+    Json.get_field k body |> Option.and_then ~fn:Json.get_string
+    |> Option.unwrap_or ~default:""
+  in
+  let thread_id = str "thread" and gate_id = str "gate" in
+  match Oasis_thread.get state.threads thread_id with
+  | None ->
+      Trail.json ~status:Net.Http.Status.NotFound ctx
+        (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some _ ->
+      let ok =
+        Oasis_thread.cancel_gate state.threads ~id:thread_id ~gate_id
+      in
+      if not ok then
+        Trail.json ~status:Net.Http.Status.NotFound ctx
+          (Json.obj [ ("error", Json.string "没有这个 gate，或它已经回答/取消") ])
+      else (
+        Oasis_thread.save state.threads ~path:(threads_file state);
+        broadcast_event state ~type_:"gate_cancelled" ~request_id:""
+          ~data:
+            (Json.obj
+              [
+                ("thread", Json.string thread_id);
+                ("gate", Json.string gate_id);
+              ]);
+        Trail.json ctx
+          (Json.obj [ ("ok", Json.bool true); ("thread", Json.string thread_id) ]))
+
+(** GET /api/thread/queue?thread=: follow-ups waiting for a free turn. *)
+let handle_thread_queue = fun (state : state) (ctx : Trail.ctx) ->
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None ->
+      Trail.json ~status:Net.Http.Status.NotFound ctx
+        (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th ->
+      Trail.json ctx
+        (Json.obj
+          [
+            ("thread", Json.string th.Oasis_thread.id);
+            ("state", Json.string (Oasis_thread.state_of th));
+            ("queue", Oasis_thread.queue_json th);
+          ])
+
+(** POST /api/thread/queue/remove {"thread", "id"}: drops a queued message
+    that has not started yet. *)
+let handle_remove_queued = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let str k =
+    Json.get_field k body |> Option.and_then ~fn:Json.get_string
+    |> Option.unwrap_or ~default:""
+  in
+  let thread_id = str "thread" and queue_id = str "id" in
+  match Oasis_thread.get state.threads thread_id with
+  | None ->
+      Trail.json ~status:Net.Http.Status.NotFound ctx
+        (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some _ ->
+      if
+        Oasis_thread.remove_queued state.threads ~id:thread_id
+          ~queue_id
+      then (
+        Oasis_thread.save state.threads ~path:(threads_file state);
+        broadcast_event state ~type_:"thread_queue_changed" ~request_id:""
+          ~data:
+            (Json.obj
+              [
+                ("thread", Json.string thread_id);
+                ("removed", Json.string queue_id);
+              ]);
+        Trail.json ctx
+          (Json.obj [ ("ok", Json.bool true); ("thread", Json.string thread_id) ]))
+      else
+        Trail.json ~status:Net.Http.Status.NotFound ctx
+          (Json.obj [ ("error", Json.string "没有这条排队消息") ])
+
+
 (** POST /api/thread/delete {"id": thread | "task": request id, "files": bool}:
     removes a conversation (or a thread-less task) from the feed and from
     threads.json; running turns are stopped first. With [files] its

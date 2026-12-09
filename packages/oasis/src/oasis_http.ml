@@ -155,6 +155,11 @@ let build_trail = fun (state : state) ->
           Trail.get "/api/thread/review" (handle_list_reviews state);
           Trail.post "/api/thread/review" (handle_post_review state);
           Trail.post "/api/thread/review/resolve" (handle_resolve_reviews state);
+          Trail.get "/api/needs" (handle_needs state);
+          Trail.post "/api/gate/answer" (handle_gate_answer state);
+          Trail.post "/api/gate/cancel" (handle_gate_cancel state);
+          Trail.get "/api/thread/queue" (handle_thread_queue state);
+          Trail.post "/api/thread/queue/remove" (handle_remove_queued state);
           Trail.post "/api/thread/delete" (handle_delete state);
           Trail.get "/api/workspace/file" (handle_workspace_file state);
           Trail.get "/api/alerts" (handle_list_alerts state);

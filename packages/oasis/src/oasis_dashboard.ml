@@ -147,6 +147,30 @@ body.resizing{cursor:col-resize;user-select:none}
 .dtabs{flex:none;display:flex;gap:2px;padding:0 14px;border-bottom:1px solid var(--line);height:36px;align-items:flex-end}
 .dtab{background:none;border:0;padding:7px 10px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent}
 .dtab.on{color:var(--text);border-bottom-color:var(--accent)}
+.st.waiting_input,.st.queued{color:var(--warn,#d29922)}
+.st.done{color:var(--ok)}
+.pill.waiting_input{background:rgba(210,153,34,.16);color:var(--warn,#d29922)}
+.pill.queued{background:rgba(139,148,158,.14);color:var(--muted)}
+.pill.done{background:rgba(63,185,80,.14);color:var(--ok)}
+.needs{margin:8px;border:1px solid rgba(210,153,34,.45);border-radius:8px;background:rgba(210,153,34,.06);overflow:hidden}
+.needs .nh{display:flex;align-items:center;gap:8px;padding:7px 10px;border-bottom:1px solid rgba(210,153,34,.25);font-size:11.5px;color:var(--warn,#d29922)}
+.needs .nc{padding:8px 10px;border-top:1px solid rgba(210,153,34,.18);cursor:pointer}
+.needs .nc:hover{background:rgba(210,153,34,.09)}
+.needs .nq{font-size:12.5px;line-height:1.45;margin:3px 0 5px;color:var(--text)}
+.needs .nm{font-size:11px;color:var(--dim)}
+.gatebox{margin:10px 14px 0;border:1px solid rgba(210,153,34,.45);border-radius:8px;background:rgba(210,153,34,.07);padding:10px 12px}
+.gatebox .gh{font-size:11.5px;color:var(--warn,#d29922);margin-bottom:5px}
+.gatebox .gq{font-size:13px;line-height:1.5;color:var(--text);margin-bottom:8px}
+.gatebox textarea{width:100%;box-sizing:border-box;background:var(--bg);border:1px solid var(--line2);border-radius:6px;padding:7px 9px;outline:none;line-height:1.45;resize:vertical;min-height:58px}
+.gatebox textarea:focus{border-color:var(--accent)}
+.gateopts{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:7px}
+.gateopts button{background:var(--panel2);border:1px solid var(--line2);border-radius:12px;color:var(--text);padding:2px 9px;cursor:pointer;font-size:11.5px}
+.gateopts button:hover{border-color:var(--accent)}
+.gatebox .gbar{display:flex;gap:7px;margin-top:7px;align-items:center}
+.qlist{margin:8px 14px 0;font-size:11.5px;color:var(--dim)}
+.qlist .qi{display:flex;gap:7px;align-items:center;padding:3px 0;border-top:1px solid var(--line)}
+.qlist .qi .qt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.qlist .qi button{background:none;border:0;color:var(--dim);cursor:pointer}
 
 /* conversation */
 #detail .dbody{flex:1;display:flex;flex-direction:column;min-height:0}
@@ -358,6 +382,7 @@ body.resizing{cursor:col-resize;user-select:none}
     <span class="desk-stat" id="h-agt"><span class="dot"></span>Agent <b>–</b></span>
     <span class="desk-stat" id="h-today">API 今日 <b>–</b> 次</span>
     <span class="desk-stat" id="h-alerts"></span>
+    <span class="desk-stat" id="h-needs" style="display:none;cursor:pointer"></span>
     <span id="h-ws"><span class="dot"></span>连接中</span>
     <button class="railbtn" id="setup-open" title="账户与 agent 配置 / Accounts and agents">设置</button>
     <button class="railbtn" id="new-task" type="button" title="开始另一个任务。正在跑的任务不会停">新任务</button>
@@ -404,6 +429,7 @@ body.resizing{cursor:col-resize;user-select:none}
       <div class="colhead">任务
         <div class="r filters" id="filters">
           <button data-f="all" class="on">全部</button>
+          <button data-f="needs">需要你</button>
           <button data-f="running">进行中</button>
           <button data-f="failed">失败</button>
           <button class="railbtn" id="list-hide" title="收起任务栏（[）" style="margin-left:6px">‹</button>
@@ -518,7 +544,7 @@ document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
 const S = { routeFold: localStorage.getItem('oasis_route_fold') === '1', tasks: [], sel: null, detail: null, filter: 'all', dirtyList: true, dirtyDetail: false,
             localAnswers: {}, refs: {}, pendingRef: null, detailTab: 'trace', openTools: new Set(), openText: new Set(),
             threads: [], selKey: null, selThread: null, thread: null, external: [], ext: null,
-            git: null, diff: null, reviews: [], pendingReviews: [] };
+            git: null, diff: null, reviews: [], pendingReviews: [], needs: [] };
 
 /* ---------- command bar ---------- */
 let mode = '';
@@ -689,8 +715,6 @@ async function followUp() {
   }
   const id = S.selThread;
   if (!text || !id) { box.focus(); return; }
-  const row = threadRow(id);
-  if (row && row.status === 'running') { toast('上一轮还在进行，完成或停止后再继续'); return; }
   box.value = '';
   await send(text, { 'X-Oasis-Thread': id }, true);
 }
@@ -712,6 +736,15 @@ async function send(text, extra, stream) {
   if (repo && !headers['X-Oasis-Source-Repo']) { headers['X-Oasis-Source-Repo'] = repo; localStorage.setItem('oasis_repo', repo); }
   try {
     const res = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify({ model: null, messages: [{ role: 'user', content: text }], stream }) });
+    if (res.status === 202) {
+      let j = {};
+      try { j = await res.json(); } catch (e) {}
+      toast(j.message || '当前轮还在跑，消息已排队');
+      S.pendingRef = null;
+      S.dirtyList = true;
+      if (j.thread && j.thread === S.selThread) setTimeout(loadThread, 250);
+      return;
+    }
     if (!res.ok || !res.body) {
       let msg = 'HTTP ' + res.status;
       try { const j = await res.json(); msg += ' ' + (j.error || JSON.stringify(j)); } catch (e) {}
@@ -755,13 +788,15 @@ document.querySelectorAll('#filters button').forEach(b => b.onclick = () => {
 });
 async function loadList() {
   try {
-    const [j, th, act] = await Promise.all([
+    const [j, th, act, nd] = await Promise.all([
       fetch('/api/feed?limit=150').then(r => r.json()),
       fetch('/api/threads?limit=80').then(r => r.json()),
       fetch('/api/activity?limit=40').then(r => r.json()),
+      fetch('/api/needs').then(r => r.ok ? r.json() : { items: [] }).catch(() => ({ items: [] })),
     ]);
     S.tasks = j.tasks || [];
     S.threads = th.threads || [];
+    S.needs = nd.items || [];
     S.external = (act.sessions || []).filter(s => s.agent && s.agent !== 'oasis' && s.session_id);
     if (S.ext) {
       const fresh = S.external.find(s => s.agent === S.ext.agent && s.session_id === S.ext.session_id);
@@ -781,10 +816,12 @@ function rowsAll() {
     ts.sort((a, b) => (a.turn || 0) - (b.turn || 0) || a.started_ms - b.started_ms);
     const last = ts[ts.length - 1], th = store.get(k);
     rows.push({ key: k, thread: last.thread || '', last, tasks: ts, title: (th && th.title) || ts[0].title, n: Math.max(ts.length, last.turn || 0, th ? th.turns : 0),
-      status: last.status, mode: last.mode, executor: last.executor, at: last.started_ms, dur: last.duration_ms, source: last.source });
+      status: (th && th.state) || last.status, mode: last.mode, executor: last.executor, at: last.started_ms, dur: last.duration_ms, source: last.source,
+      needs: (th && th.needs) || 0, queued: (th && th.queued) || 0, gate: th ? th.gate : null });
   });
   S.threads.forEach(th => { if (!by.has(th.id)) rows.push({ key: th.id, thread: th.id, last: null, tasks: [], title: th.title, n: th.turns,
-    status: th.status, mode: th.mode, executor: th.executor, at: th.updated_ms, dur: null, source: '', hist: true }); });
+    status: th.state || th.status, mode: th.mode, executor: th.executor, at: th.updated_ms, dur: null, source: '', hist: true,
+    needs: th.needs || 0, queued: th.queued || 0, gate: th.gate || null }); });
   (S.external || []).forEach(s => {
     const meta = EXT[s.agent] || { name: s.agent };
     const base = (s.project || '').split('/').filter(Boolean).pop() || s.project || '';
@@ -799,27 +836,49 @@ function rowsAll() {
 function statusGlyph(st) {
   if (st === 'running') return '<span class="spin"></span>';
   if (st === 'external') return '◦';
-  return st === 'ok' ? '✓' : st === 'cancelled' ? '■' : st === 'interrupted' ? '⏸' : '✗';
+  if (st === 'waiting_input') return '?';
+  if (st === 'queued') return '⏳';
+  if (st === 'waiting_approval') return '!';
+  if (st === 'done') return '✓';
+  return st === 'ok' ? '✓' : st === 'cancelled' ? '■' : st === 'interrupted' ? '⏸' : st === 'idle' ? '·' : '✗';
 }
 function visibleTasks() {
-  return rowsAll().filter(r => S.filter === 'all' || r.status === S.filter);
+  if (S.filter === 'needs') return rowsAll().filter(r => r.status === 'waiting_input' || r.needs > 0);
+  return rowsAll().filter(r => S.filter === 'all' || r.status === S.filter || (S.filter === 'running' && r.status === 'queued'));
+}
+function needsHtml() {
+  if (!S.needs.length) return '';
+  const cards = S.needs.map(n => {
+    const g = n.gate || {};
+    return '<div class="nc" data-need="' + esc(n.thread) + '"><div class="nm">' + esc(n.title || '') + (n.queued ? ' · 排队 ' + n.queued : '') + '</div>' +
+      '<div class="nq">' + esc(g.question || '') + '</div><span class="more">打开并回答 →</span></div>';
+  }).join('');
+  return '<div class="needs"><div class="nh"><b>' + S.needs.length + ' 个需要你</b><span class="dim">agent 在等你回答；回答后会接着原来的会话跑</span></div>' + cards + '</div>';
 }
 function renderList() {
   const box = $('tasks');
   const list = visibleTasks();
-  if (!list.length) { box.innerHTML = '<div class="empty">' + (S.tasks.length || S.threads.length || (S.external || []).length ? '没有符合条件的任务' : '还没有任务<br><span style="font-size:12px">从上方输入，或通过 API / MCP 调用网关</span>') + '</div>'; return; }
-  box.innerHTML = list.map(r => {
+  const hn = $('h-needs');
+  if (hn) {
+    hn.style.display = S.needs.length ? '' : 'none';
+    hn.innerHTML = S.needs.length ? '<span class="dot warn"></span><b>' + S.needs.length + '</b> 个需要你' : '';
+  }
+  if (!list.length) { box.innerHTML = needsHtml() + '<div class="empty">' + (S.tasks.length || S.threads.length || (S.external || []).length ? '没有符合条件的任务' : '还没有任务<br><span style="font-size:12px">从上方输入，或通过 API / MCP 调用网关</span>') + '</div>'; return; }
+  box.innerHTML = needsHtml() + list.map(r => {
     const m = r.mode === 'external' ? '<span class="tag agent">' + esc(r.executor) + '</span>' : r.mode === 'agent' ? '<span class="tag agent">Agent</span>' : r.mode === 'committee' ? '<span class="tag chat">委员会</span>' : (r.mode ? '<span class="tag chat">问答</span>' : '');
     const where = r.external ? ((r.external.project || '').split('/').filter(Boolean).pop() || '') : (r.executor || (r.status === 'running' ? '路由中' : '无执行者'));
     return '<div class="task' + (r.key === S.selKey ? ' sel' : '') + '" data-k="' + esc(r.key) + '">' +
       '<div class="st ' + r.status + '">' + statusGlyph(r.status) + '</div>' +
       '<div class="t"><span class="tt">' + (esc(r.title) || '<span class="dim">（无标题）</span>') + '</span>' +
+      (r.needs ? '<span class="pill waiting_input">需要你</span>' : '') +
+      (r.queued ? '<span class="nturn">排队 ' + r.queued + '</span>' : '') +
       (r.external ? '' : '<button type="button" class="xdel" data-k="' + esc(r.key) + '" title="删除这条任务，保留产出文件">×</button>') + '</div>' +
       '<div class="m">' + m + (r.n > 1 ? '<span class="nturn">' + r.n + ' 轮</span>' : '') + '<span>' + esc(where) + '</span><span>' + fmtDur(r.dur) + '</span>' +
       '<span>' + (r.hist ? '历史' : esc(SRC[r.source] || r.source)) + '</span><span style="margin-left:auto">' + ago(r.at) + '</span></div></div>';
   }).join('');
   box.querySelectorAll('.task').forEach(el => el.onclick = () => select(el.dataset.k));
   box.querySelectorAll('.xdel').forEach(btn => btn.onclick = (ev) => { ev.stopPropagation(); deleteRow(btn.dataset.k, true); });
+  box.querySelectorAll('[data-need]').forEach(el => el.onclick = () => { select(el.dataset.need); S.detailTab = 'conv'; renderDetail(false); });
   syncFollow();
 }
 function select(key) {
@@ -911,9 +970,12 @@ function renderFiles() {
 async function loadThread() {
   if (!S.selThread) { S.thread = null; return; }
   try {
+    const sig = th => th ? (th.gates || []).map(g => g.id + ':' + g.status).join('|') + '|' + (th.queue || []).length : '';
+    const before = sig(S.thread);
     const r = await fetch('/api/thread?id=' + encodeURIComponent(S.selThread));
     S.thread = r.ok ? await r.json() : null;
-    if (S.detailTab === 'conv' || S.detailTab === 'diff' || !S.detail) renderDetail(false); else syncFollow();
+    const needs = !!(S.thread && ((S.thread.gates || []).some(g => g.status === 'open') || (S.thread.queue || []).length));
+    if (S.detailTab === 'conv' || S.detailTab === 'diff' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
   } catch (e) {}
 }
 async function loadGit() {
@@ -1129,7 +1191,7 @@ function scoreTable(route) {
 }
 const REASON = { unknown_account: '未在配置中', disabled: '已停用', model_not_served: '不提供所需模型', context_too_small: '上下文不够', budget_exhausted: '预算用完', daily_limit_reached: '今日次数用完', quota_parked: '额度暂停中', circuit_open: '熔断中', rpm_exhausted: '每分钟限额满', concurrency_limit: '并发已满' };
 
-const ST = { running: '进行中', ok: '完成', failed: '失败', cancelled: '已停止', interrupted: '已中断' };
+const ST = { running: '进行中', ok: '完成', done: '完成', failed: '失败', cancelled: '已停止', interrupted: '已中断', waiting_input: '需要你', waiting_approval: '待批准', queued: '排队中', idle: '空闲' };
 function syncFollow() {
   if (S.ext) {
     const s = S.ext;
@@ -1149,10 +1211,13 @@ function syncFollow() {
   $('followbar').classList.toggle('on', !!id);
   if (!id) return;
   const row = threadRow(id);
-  const running = !!(row && row.status === 'running');
-  $('follow-go').disabled = running;
+  const th = S.thread;
+  const gate = th && th.gates ? th.gates.find(g => g.status === 'open') : null;
+  const running = !!(row && (row.status === 'running' || row.status === 'queued'));
+  $('follow-go').disabled = false;
   const who = row && row.executor ? row.executor : '';
-  $('follow-hint').textContent = running ? '这一轮还在进行——完成或停止后可以继续' :
+  $('follow-hint').textContent = gate ? 'agent 在等你回答上面的问题；也可以先发一条消息，它会排队等这轮结束' :
+    running ? '当前轮还在跑：发送会排队，等它结束后自动执行' :
     row && row.mode === 'agent' ? '继续交给 agent ' + who + '：续接它自己的会话，它记得之前做过什么' :
     row && row.mode === 'committee' ? '继续由同一组委员会成员作答，带上前面的对话' :
     '继续对话：带上前面 ' + (row ? row.n : '') + ' 轮内容' + (who ? '，优先由 ' + who + ' 回答' : '');
@@ -1228,6 +1293,78 @@ function wireReviewControls(box) {
   box.querySelectorAll('[data-rv]').forEach(b => b.onclick = () => resolveReview(b.dataset.rv));
   box.querySelectorAll('[data-pending]').forEach(b => b.onclick = () => { S.pendingReviews.splice(parseInt(b.dataset.pending, 10), 1); renderDetail(false); });
 }
+function openGateOf(th) {
+  return th && th.gates ? th.gates.find(g => g.status === 'open') : null;
+}
+function gateBanner(th) {
+  const g = openGateOf(th);
+  if (!g) return '';
+  const opts = (g.options || []).map(o =>
+    '<button type="button" data-gate-opt="' + esc(o) + '">' + esc(o) + '</button>').join('');
+  return '<div class="gatebox" data-gate="' + esc(g.id) + '">' +
+    '<div class="gh">需要你回答 · ' + esc(g.asked_by || 'agent') + '</div>' +
+    '<div class="gq">' + esc(g.question) + '</div>' +
+    (opts ? '<div class="gateopts">' + opts + '</div>' : '') +
+    '<textarea id="gate-answer" rows="3" placeholder="写下回答；回答会作为下一轮交给同一个 agent"></textarea>' +
+    '<div class="gbar"><button class="sbtn" id="gate-send" data-gate="' + esc(g.id) + '">回答并继续</button>' +
+    '<button class="sbtn" id="gate-cancel" data-gate="' + esc(g.id) + '">忽略这个问题</button>' +
+    '<span class="dim">首个回答生效；有 CLI 会话就续接，否则带上 transcript</span></div></div>';
+}
+function queueHtml(th) {
+  const q = th && th.queue ? th.queue : [];
+  if (!q.length) return '';
+  return '<div class="qlist"><div><b>排队 ' + q.length + ' 条</b> <span class="dim">当前轮结束后按顺序执行</span></div>' +
+    q.map(x => '<div class="qi"><span class="qt" title="' + esc(x.prompt) + '">' + esc(x.prompt) + '</span>' +
+      '<button type="button" data-qrm="' + esc(x.id) + '" title="移除这条排队消息">移除</button></div>').join('') + '</div>';
+}
+async function answerGate(gateId) {
+  const ta = $('gate-answer');
+  const answer = ta ? ta.value.trim() : '';
+  if (!answer) { toast('先写回答'); if (ta) ta.focus(); return; }
+  try {
+    const r = await fetch('/api/gate/answer', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, gate: gateId, answer }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '回答失败'); return; }
+    toast(j.resumed ? '已回答，agent 继续' : '已回答，送进 agent 的收件箱');
+    S.dirtyList = true;
+    await loadThread();
+    renderDetail(false);
+    if (j.resumed) setTimeout(() => loadDetail(false), 350);
+  } catch (e) { toast('回答失败'); }
+}
+async function cancelGate(gateId) {
+  try {
+    const r = await fetch('/api/gate/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, gate: gateId }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '取消失败'); return; }
+    toast('已忽略这个问题');
+    S.dirtyList = true;
+    await loadThread();
+    renderDetail(false);
+  } catch (e) { toast('取消失败'); }
+}
+async function removeQueued(id) {
+  try {
+    const r = await fetch('/api/thread/queue/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, id }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '移除失败'); return; }
+    toast('已移除');
+    await loadThread();
+    renderDetail(false);
+  } catch (e) { toast('移除失败'); }
+}
+function wireGateControls(box) {
+  box.querySelectorAll('[data-gate-opt]').forEach(b => b.onclick = () => {
+    const ta = $('gate-answer');
+    if (ta) { ta.value = b.dataset.gateOpt; ta.focus(); }
+  });
+  if ($('gate-send')) $('gate-send').onclick = () => answerGate($('gate-send').dataset.gate);
+  if ($('gate-cancel')) $('gate-cancel').onclick = () => cancelGate($('gate-cancel').dataset.gate);
+  box.querySelectorAll('[data-qrm]').forEach(b => b.onclick = () => removeQueued(b.dataset.qrm));
+}
 function renderDetail(scrollEnd) {
   if (S.ext) { renderExternal(scrollEnd); return; }
   const d = S.detail;
@@ -1253,11 +1390,13 @@ function renderDetail(scrollEnd) {
     box.innerHTML = '<div class="dhead"><div class="dtitle">' + esc(th ? th.title : '加载…') + '</div><div class="chips"><span>历史对话（网关重启前的记录，执行过程未保存）</span>' +
       (th ? '<span><b>' + th.turns.length + '</b> 轮</span>' : '') + '<span class="mono dim">' + esc(S.selThread) + '</span>' +
       '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' + tabs +
+      gateBanner(th) + queueHtml(th) +
       '<div class="scroll">' + (onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
     $('del-btn').onclick = deleteSel;
     if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
     box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; renderDetail(false); });
     wireReviewControls(box);
+    wireGateControls(box);
     const sc0 = box.querySelector('.scroll'); if (sc0 && scrollEnd) sc0.scrollTop = sc0.scrollHeight;
     return;
   }
@@ -1265,6 +1404,8 @@ function renderDetail(scrollEnd) {
   const atBottom = prevScroll ? (prevScroll.scrollHeight - prevScroll.scrollTop - prevScroll.clientHeight < 40) : true;
   const keepTop = prevScroll ? prevScroll.scrollTop : 0;
   const stTxt = ST[d.status] || d.status;
+  const state = (S.thread && S.thread.state) || d.status;
+  const stateTxt = ST[state] || state;
   const tts = S.selThread ? ((threadRow(S.selThread) || { tasks: [] }).tasks) : [];
   const nTurns = Math.max(tts.length, S.thread ? S.thread.turns.length : 0);
   if (S.detailTab === 'conv' && nTurns < 2) S.detailTab = 'trace';
@@ -1283,8 +1424,10 @@ function renderDetail(scrollEnd) {
   box.innerHTML =
     '<div class="dhead">' +
       '<div class="dtitle">' + (esc(d.title) || '<span class="dim">（无标题）</span>') + '</div>' +
-      '<div class="chips"><span class="pill ' + d.status + '">' + stTxt + '</span>' +
+      '<div class="chips"><span class="pill ' + state + '">' + stateTxt + '</span>' +
+        (state !== d.status ? '<span class="dim">这一轮 ' + stTxt + '</span>' : '') +
         (d.turn > 1 ? '<span>第 <b>' + d.turn + '</b> 轮</span>' : '') +
+        (S.thread && S.thread.queue && S.thread.queue.length ? '<span>排队 <b>' + S.thread.queue.length + '</b> 条</span>' : '') +
         '<span>执行 <b class="mono">' + esc(d.executor || '–') + '</b></span>' +
         '<span>' + (d.mode === 'agent' ? 'Agent' : d.mode === 'committee' ? '委员会' : '问答') + ' · ' + esc(CAT[d.category] || d.category || '通用') + '</span>' +
         '<span>耗时 <b>' + fmtDur(d.duration_ms) + '</b></span>' +
@@ -1308,6 +1451,7 @@ function renderDetail(scrollEnd) {
       (nTurns > 1 ? '<button class="dtab' + (S.detailTab === 'conv' ? ' on' : '') + '" data-t="conv">对话 · ' + nTurns + ' 轮</button>' : '') +
       (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') +
       (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') + '</div>' +
+    gateBanner(S.thread) + queueHtml(S.thread) +
     '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
   if ($('route-tog')) $('route-tog').onclick = toggleRoute;
   if ($('del-btn')) $('del-btn').onclick = deleteSel;
@@ -1318,6 +1462,7 @@ function renderDetail(scrollEnd) {
   box.querySelectorAll('.files .f').forEach(el => el.onclick = () => openFile(el.dataset.p));
   box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; if (S.detailTab === 'conv') loadThread(); renderDetail(S.detailTab === 'trace' || S.detailTab === 'conv'); });
   wireReviewControls(box);
+  wireGateControls(box);
   if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
   box.querySelectorAll('.tool .h').forEach(h => h.onclick = () => {
     const el = h.parentElement; el.classList.toggle('open');
@@ -1611,6 +1756,11 @@ function connectWs() {
         S.dirtyList = true;
         return;
       }
+      if (j.event === 'needs_input' || j.event === 'gate_answered' || j.event === 'gate_cancelled' || j.event === 'thread_queued' || j.event === 'thread_queue_changed') {
+        S.dirtyList = true;
+        const tid = j.data && j.data.thread;
+        if (tid && tid === S.selThread) setTimeout(loadThread, 200);
+      }
       if (j.event === 'task_started' && j.data && j.data.client_ref) {
         S.refs[j.request_id] = j.data.client_ref;
         if (j.data.client_ref === S.pendingRef) {
@@ -1656,6 +1806,11 @@ function setRail(on) {
 $('rail-toggle').onclick = () => setRail($('work').classList.contains('rail-off'));
 $('rail-hide').onclick = () => setRail(false);
 $('h-alerts').onclick = () => setRail(true);
+$('h-needs').onclick = () => {
+  S.filter = 'needs';
+  document.querySelectorAll('#filters button').forEach(x => x.classList.toggle('on', x.dataset.f === 'needs'));
+  renderList();
+};
 setRail(localStorage.getItem('oasis_rail') !== '0');
 
 /* ---------- left list: collapse + resize ---------- */
