@@ -225,6 +225,12 @@ body.resizing{cursor:col-resize;user-select:none}
 .racewarn{padding:8px 20px;border-bottom:1px solid var(--line);font-size:12px;color:var(--warn)}
 .racemeta{padding:8px 20px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap}
 .racemeta .mono{color:var(--text)}
+.repo{padding:12px 20px;font-size:12px;line-height:1.7}
+.repo .row{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin:3px 0}
+.repo .k{color:var(--dim);min-width:84px}
+.repo pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:11px;line-height:1.5;background:var(--panel2);border:1px solid var(--line);border-radius:5px;padding:8px;margin:6px 0;max-height:320px;overflow:auto}
+.repo .warn{color:var(--warn)}
+.repo .ok{color:var(--ok)}
 .turnblk{border-bottom:1px solid var(--line);padding:14px 20px}
 .turnblk .meta{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center}
 .turnblk .q{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:6px;padding:8px 11px;white-space:pre-wrap;word-break:break-word;margin:8px 0 10px;font-size:13px}
@@ -1004,7 +1010,7 @@ async function loadThread() {
     if (!S.raceSel && S.races.length) S.raceSel = S.races[S.races.length - 1].id;
     if (S.raceSeat && !(S.races.find(x => x.id === S.raceSel) || { seats: [] }).seats.some(s => s.seat === S.raceSeat)) S.raceSeat = null;
     const needs = !!(S.thread && ((S.thread.gates || []).some(g => g.status === 'open') || (S.thread.approvals || []).some(a => a.status === 'open') || (S.thread.queue || []).length));
-    if (S.detailTab === 'conv' || S.detailTab === 'diff' || S.detailTab === 'race' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
+    if (S.detailTab === 'conv' || S.detailTab === 'diff' || S.detailTab === 'repo' || S.detailTab === 'race' || needs || !S.detail || sig(S.thread) !== before) renderDetail(false); else syncFollow();
   } catch (e) {}
 }
 async function loadGit() {
@@ -1024,6 +1030,47 @@ async function loadGit() {
   renderDetail(false);
 }
 function reviewKey(path, line, side) { return path + ':' + line + ':' + side; }
+const SETUP = { none: '无', pending: '未运行', running: '运行中', ok: '完成', failed: '失败' };
+async function runSetup() {
+  if (!S.selThread) return;
+  try {
+    const r = await fetch('/api/workspace/setup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || 'setup 失败'); return; }
+    toast(j.ok ? 'setup 完成' : 'setup 失败：' + (j.failed_command || ''));
+    await loadThread();
+    renderDetail(false);
+  } catch (e) { toast('setup 失败'); }
+}
+function renderRepo() {
+  const th = S.thread;
+  if (!th) return '<div class="empty">加载仓库规则…</div>';
+  const r = th.repo_rules || {};
+  const setup = th.setup_status || 'none';
+  const canRun = (r.setup || []).length && setup !== 'running' && th.state !== 'running';
+  const list = (title, items) => (items && items.length)
+    ? '<div class="row"><span class="k">' + title + '</span><div>' + items.map(x => '<div class="mono">' + esc(x) + '</div>').join('') + '</div></div>'
+    : '';
+  const envKeys = Object.keys(r.env || {});
+  return '<div class="repo">' +
+    '<div class="row"><span class="k">仓库</span><span class="mono">' + esc(th.source_repo || '') + '</span></div>' +
+    '<div class="row"><span class="k">规则来源</span><span class="mono">' + esc((th.repo_commit || '').slice(0, 12)) + ' · oasis.yaml</span><span class="dim">从基线 commit 读取；agent 改 worktree 里的 oasis.yaml 不影响本轮规则</span></div>' +
+    '<div class="row"><span class="k">worktree</span><span class="mono">' + esc(th.worktree_path || '') + '</span></div>' +
+    '<div class="row"><span class="k">分支</span><span class="mono">' + esc(th.branch || '') + '</span></div>' +
+    '<div class="row"><span class="k">默认 agent</span><span class="mono">' + esc(r.agent || '（按路由）') + '</span></div>' +
+    '<div class="row"><span class="k">workspace</span><span class="mono">' + esc(r.workspace_mode || '（继承全局）') + '</span></div>' +
+    '<div class="row"><span class="k">setup</span><span class="' + (setup === 'failed' ? 'warn' : setup === 'ok' ? 'ok' : '') + '">' + esc(SETUP[setup] || setup) + '</span>' +
+      (canRun ? '<button class="sbtn" id="setup-run" type="button">运行 setup</button>' : '') + '</div>' +
+    list('setup 命令', r.setup) +
+    (th.setup_output ? '<details><summary>setup 输出</summary><pre>' + esc(th.setup_output) + '</pre></details>' : '') +
+    list('archive 命令', r.archive) +
+    (envKeys.length ? '<div class="row"><span class="k">env</span><span class="mono">' + envKeys.map(esc).join(', ') + '</span><span class="dim">值不显示</span></div>' : '') +
+    list('env_passthrough', r.env_passthrough) +
+    list('review.ignore', r.review_ignore) +
+    (r.review_instructions ? '<div class="row"><span class="k">评审约定</span><div>' + esc(r.review_instructions) + '</div></div>' : '') +
+    '</div>';
+}
 function renderDiff() {
   const g = S.git;
   if (!g) return '<div class="empty">加载变更…</div>';
@@ -1047,7 +1094,8 @@ function renderDiff() {
   const head = '<div class="diffhead"><span>仓库</span><span class="mono" title="' + esc(g.source_repo) + '">' + esc(g.source_repo) + '</span>' +
     '<span>分支</span><span class="mono">' + esc(g.branch) + '</span>' +
     '<span>基线</span><span class="mono">' + esc((g.base_ref || '').slice(0, 12)) + '</span>' +
-    '<span>worktree</span><span class="mono" title="' + esc(g.worktree) + '">' + esc(g.worktree) + '</span></div>';
+    '<span>worktree</span><span class="mono" title="' + esc(g.worktree) + '">' + esc(g.worktree) + '</span>' +
+    (S.thread && S.thread.repo_commit ? '<span>setup</span><span class="' + (S.thread.setup_status === 'failed' ? 'warn' : '') + '">' + esc(SETUP[S.thread.setup_status] || S.thread.setup_status || '无') + '</span>' : '') + '</div>';
   const bar = '<div class="diffbar"><button class="sbtn" id="rv-submit" type="button"' + (S.pendingReviews.length ? '' : ' disabled') + '>提交评审' + (S.pendingReviews.length ? '（' + S.pendingReviews.length + '）' : '') + '</button>' +
     '<span class="dim">点新增/上下文行右侧的 + 写评论；提交后作为下一轮交给同一个 agent，仍在同一个 worktree。</span></div>';
   const lines = String(d.diff || '').split('\n');
@@ -1501,27 +1549,31 @@ function renderDetail(scrollEnd) {
     const th = S.thread;
     const saved = th && th.turns ? th.turns.map(x => x.answer || '').filter(Boolean).join('\n\n') : '';
     const gitThread = !!(th && (th.worktree_path || th.source_repo));
+    const repoThread = !!(th && th.repo_commit);
     const hasRace = !!(S.races && S.races.length);
     S.pdfTitle = (th && th.title) || 'Oasis';
     S.pdfText = saved;
     if (!isPhone() || !saved) S.detailTab = S.detailTab === 'files' ? 'conv' : S.detailTab;
     if (!gitThread && S.detailTab === 'diff') S.detailTab = 'conv';
+    if (!repoThread && S.detailTab === 'repo') S.detailTab = 'conv';
     if (!hasRace && S.detailTab === 'race') S.detailTab = 'conv';
     if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
     const onFiles = isPhone() && S.detailTab === 'files' && !!saved;
     const onDiff = S.detailTab === 'diff';
     const onRace = S.detailTab === 'race';
-    const showTabs = (isPhone() && saved) || gitThread || hasRace;
+    const onRepo = S.detailTab === 'repo';
+    const showTabs = (isPhone() && saved) || gitThread || repoThread || hasRace;
     const tabs = showTabs ? '<div class="dtabs">' +
-      '<button class="dtab' + (S.detailTab === 'conv' || (!onFiles && !onDiff && !onRace) ? ' on' : '') + '" data-t="conv">对话</button>' +
+      '<button class="dtab' + (S.detailTab === 'conv' || (!onFiles && !onDiff && !onRace && !onRepo) ? ' on' : '') + '" data-t="conv">对话</button>' +
       (saved ? '<button class="dtab' + (onFiles ? ' on' : '') + '" data-t="files">产出</button>' : '') +
       (gitThread ? '<button class="dtab' + (onDiff ? ' on' : '') + '" data-t="diff">变更</button>' : '') +
+      (repoThread ? '<button class="dtab' + (onRepo ? ' on' : '') + '" data-t="repo">配置</button>' : '') +
       (hasRace ? '<button class="dtab' + (onRace ? ' on' : '') + '" data-t="race">对比</button>' : '') + '</div>' : '';
     box.innerHTML = '<div class="dhead"><div class="dtitle">' + esc(th ? th.title : '加载…') + '</div><div class="chips"><span>历史对话（网关重启前的记录，执行过程未保存）</span>' +
       (th ? '<span><b>' + th.turns.length + '</b> 轮</span>' : '') + '<span class="mono dim">' + esc(S.selThread) + '</span>' +
       '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' + tabs +
       approvalBanner(th) + gateBanner(th) + queueHtml(th) +
-      '<div class="scroll">' + (onRace ? renderRace() : onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
+      '<div class="scroll">' + (onRace ? renderRace() : onDiff ? renderDiff() : onRepo ? renderRepo() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
     $('del-btn').onclick = deleteSel;
     if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
     box.querySelectorAll('.dtab').forEach(b => b.onclick = () => {
@@ -1531,6 +1583,7 @@ function renderDetail(scrollEnd) {
     });
     wireReviewControls(box);
     wireGateControls(box);
+    if ($('setup-run')) $('setup-run').onclick = runSetup;
     const sc0 = box.querySelector('.scroll'); if (sc0 && scrollEnd) sc0.scrollTop = sc0.scrollHeight;
     return;
   }
@@ -1544,8 +1597,10 @@ function renderDetail(scrollEnd) {
   const nTurns = Math.max(tts.length, S.thread ? S.thread.turns.length : 0);
   if (S.detailTab === 'conv' && nTurns < 2) S.detailTab = 'trace';
   const gitThread = !!(S.thread && (S.thread.worktree_path || S.thread.source_repo));
+  const repoThread = !!(S.thread && S.thread.repo_commit);
   const hasRace = !!(S.races && S.races.length);
   if (!gitThread && S.detailTab === 'diff') S.detailTab = 'trace';
+  if (!repoThread && S.detailTab === 'repo') S.detailTab = 'trace';
   if (!hasRace && S.detailTab === 'race') S.detailTab = 'trace';
   if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
   const ws = wsId();
@@ -1588,9 +1643,10 @@ function renderDetail(scrollEnd) {
       (nTurns > 1 ? '<button class="dtab' + (S.detailTab === 'conv' ? ' on' : '') + '" data-t="conv">对话 · ' + nTurns + ' 轮</button>' : '') +
       (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') +
       (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') +
+      (repoThread ? '<button class="dtab' + (S.detailTab === 'repo' ? ' on' : '') + '" data-t="repo">配置</button>' : '') +
       (hasRace ? '<button class="dtab' + (S.detailTab === 'race' ? ' on' : '') + '" data-t="race">对比</button>' : '') + '</div>' +
     approvalBanner(S.thread) + gateBanner(S.thread) + queueHtml(S.thread) +
-    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'race' ? renderRace() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
+    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'repo' ? renderRepo() : S.detailTab === 'race' ? renderRace() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
   if ($('route-tog')) $('route-tog').onclick = toggleRoute;
   if ($('del-btn')) $('del-btn').onclick = deleteSel;
   if ($('wd-chip')) $('wd-chip').onclick = () => copy(d.workdir);
@@ -1605,6 +1661,7 @@ function renderDetail(scrollEnd) {
   });
   wireReviewControls(box);
   wireGateControls(box);
+  if ($('setup-run')) $('setup-run').onclick = runSetup;
   if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
   box.querySelectorAll('.tool .h').forEach(h => h.onclick = () => {
     const el = h.parentElement; el.classList.toggle('open');

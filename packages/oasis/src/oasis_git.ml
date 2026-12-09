@@ -184,6 +184,20 @@ let head_commit = fun path ->
       if String.is_empty commit then Error "repository has no HEAD commit"
       else Ok commit
 
+(** Reads [path] as it exists in [rev], without touching the working tree.
+    Returns [Ok None] when the path is absent from that revision. *)
+let read_file_at = fun ~source_repo ~rev ~path ->
+  if String.is_empty (String.trim rev) || String.is_empty (String.trim path) then
+    Error "empty revision or path"
+  else
+    match git_raw ~cwd:source_repo [ "cat-file"; "-e"; rev ^ ":" ^ path ] with
+    | Error e -> Error e
+    | Ok (_, _, 0, _) -> (
+        match git ~cwd:source_repo [ "show"; rev ^ ":" ^ path ] with
+        | Ok out -> Ok (Some out)
+        | Error e -> Error e)
+    | Ok _ -> Ok None
+
 let has_unmerged = fun path ->
   match git ~cwd:path [ "ls-files"; "-u" ] with
   | Error _ -> true
@@ -290,7 +304,71 @@ let remove_worktree = fun ~source_repo ~worktree_path ~branch ~base_ref ->
 let take_limited = fun text limit ->
   if String.length text <= limit then (text, false) else (String.sub text ~offset:0 ~len:limit, true)
 
-let diff = fun ~worktree_path ~base_ref ->
+(** The [b/...] path of a [diff --git a/... b/...] header, when it can be
+    read. Git quotes unusual paths; those are left unfiltered. *)
+let diff_header_path = fun line ->
+  if not (String.starts_with ~prefix:"diff --git " line) then None
+  else
+    let rest = String.sub line ~offset:11 ~len:(String.length line - 11) in
+    match String.index_of rest ~char:' ' with
+    | None -> None
+    | Some i ->
+        let after = String.sub rest ~offset:(i + 1) ~len:(String.length rest - i - 1) in
+        if String.starts_with ~prefix:"b/" after then
+          Some (String.sub after ~offset:2 ~len:(String.length after - 2))
+        else None
+
+let filter_diff = fun ~ignore text ->
+  if List.is_empty ignore then text
+  else
+    let lines = String.split ~by:"\n" text in
+    let rec go keep acc = function
+      | [] -> String.concat "\n" (List.rev acc)
+      | line :: rest -> (
+          match diff_header_path line with
+          | Some path ->
+              if Oasis_repo.path_ignored ignore path then go false acc rest
+              else go true (line :: acc) rest
+          | None -> if keep then go keep (line :: acc) rest else go keep acc rest)
+    in
+    go true [] lines
+
+(** A porcelain line's path. Renames use the destination side. *)
+let porcelain_path = fun line ->
+  let n = String.length line in
+  if n < 4 then None
+  else
+    let rest = String.sub line ~offset:3 ~len:(n - 3) in
+    let rest =
+      match String.index_of rest ~char:'>' with
+      | Some i ->
+          String.sub rest ~offset:(i + 1) ~len:(String.length rest - i - 1)
+          |> String.trim
+      | None -> String.trim rest
+    in
+    let rest =
+      if
+        String.length rest >= 2
+        && Char.equal (String.get_unchecked rest ~at:0) '"'
+        && Char.equal (String.get_unchecked rest ~at:(String.length rest - 1)) '"'
+      then String.sub rest ~offset:1 ~len:(String.length rest - 2)
+      else rest
+    in
+    if String.is_empty rest then None else Some rest
+
+let filter_status = fun ~ignore text ->
+  if List.is_empty ignore then text
+  else
+    String.split ~by:"\n" text
+    |> List.filter ~fn:(fun line ->
+           if String.is_empty (String.trim line) then false
+           else
+             match porcelain_path line with
+             | Some path -> not (Oasis_repo.path_ignored ignore path)
+             | None -> true)
+    |> String.concat "\n"
+
+let diff = fun ~ignore ~worktree_path ~base_ref ->
   match abs_dir worktree_path with
   | Error e -> Error ("worktree: " ^ e)
   | Ok worktree_path ->
@@ -303,11 +381,15 @@ let diff = fun ~worktree_path ~base_ref ->
               let detail = String.trim err in
               Error (if String.is_empty detail then "git diff failed" else detail)
             else
+              let raw_diff = filter_diff ~ignore raw_diff in
               let diff_text, diff_truncated = take_limited raw_diff max_diff in
               let status_text, status_truncated =
                 match git_raw ~cwd:worktree_path [ "status"; "--porcelain" ] with
                 | Error _ -> ("", false)
-                | Ok (raw, _, _, truncated) -> take_limited raw max_status |> fun (s, t) -> (s, t || truncated)
+                | Ok (raw, _, _, truncated) ->
+                    let raw = filter_status ~ignore raw in
+                    take_limited raw max_status
+                    |> fun (s, t) -> (s, t || truncated)
               in
               let all_untracked =
                 String.split ~by:"\n" status_text

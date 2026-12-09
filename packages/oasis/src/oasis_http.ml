@@ -153,6 +153,8 @@ let build_trail = fun (state : state) ->
           Trail.get "/api/workspace" (handle_workspace state);
           Trail.get "/api/workspace/git" (handle_workspace_git state);
           Trail.get "/api/workspace/diff" (handle_workspace_diff state);
+          Trail.get "/api/workspace/repo" (handle_workspace_repo state);
+          Trail.post "/api/workspace/setup" (handle_workspace_setup state);
           Trail.get "/api/thread/race" (handle_thread_race state);
           Trail.get "/api/thread/race/diff" (handle_thread_race_diff state);
           Trail.get "/api/thread/review" (handle_list_reviews state);

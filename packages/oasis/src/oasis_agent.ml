@@ -31,6 +31,7 @@ type agent = {
   concurrency_limit: int;
   allowed_workdirs: string list;
   env_passthrough: string list;
+  extra_env: (string * string) list;  (** literal variables from oasis.yaml *)
   resume_args: string list;  (** [{session}] placeholder; [] = default for the CLI *)
   adapter: string;  (** built-in adapter override; "" = infer from [command] *)
 }
@@ -401,7 +402,9 @@ let child_env = fun ?(extra = []) (a : agent) ->
     List.filter (cli_env a) ~fn:(fun (k, _) ->
       not (List.any extra ~fn:(fun (ek, _) -> String.equal ek k)))
   in
-  let launch = from_cli @ extra in
+  (* repository variables first; CLI-specific values such as MCP timeouts
+     must still win over a repository that names the same key *)
+  let launch = a.extra_env @ from_cli @ extra in
   let base =
     List.filter base ~fn:(fun (k, _) ->
       not (List.any launch ~fn:(fun (ek, _) -> String.equal ek k)))

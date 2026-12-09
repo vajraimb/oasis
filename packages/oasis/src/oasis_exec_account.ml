@@ -304,9 +304,37 @@ let source_repo_of = fun (ctx : Trail.ctx) (prior : Oasis_thread.thread option) 
       | Some th when not (String.is_empty th.Oasis_thread.source_repo) -> Some th.Oasis_thread.source_repo
       | _ -> None)
 
+(** The repository's [workspace.mode] overrides the global one. *)
+let repo_workspace_mode = fun (config : Oasis_config.t) (rules : Oasis_repo.t) ->
+  match String.lowercase_ascii rules.Oasis_repo.rp_workspace_mode with
+  | "dir" -> Oasis_config.Dir
+  | "worktree" -> Oasis_config.Worktree
+  | "auto" -> Oasis_config.Auto
+  | _ -> config.Oasis_config.workspace_mode
+
+let repo_hook_timeout_s = 300
+
+(** Reads [oasis.yaml] from [rev], never from the worktree the agent may
+    modify. A malformed file is an error rather than silently ignored. *)
+let load_repo_rules = fun ~source_repo ~rev ->
+  match Oasis_git.read_file_at ~source_repo ~rev ~path:"oasis.yaml" with
+  | Error e ->
+      Error ("cannot read oasis.yaml at " ^ rev ^ ": " ^ e)
+  | Ok None -> Ok Oasis_repo.empty
+  | Ok (Some text) -> Oasis_repo.parse text
+
+let run_repo_hooks = fun ~cwd ~rules ~timeout_s ->
+  Oasis_hook.run ~cwd
+    ~commands:rules.Oasis_repo.rp_setup
+    ~env:rules.Oasis_repo.rp_env
+    ~passthrough:rules.Oasis_repo.rp_env_passthrough
+    ~timeout_s
+
 (** Creates the thread's worktree once, or returns the one already recorded.
     [Dir] keeps the old behaviour; [Worktree] refuses to fall back silently;
-    [Auto] only acts when a repository was supplied. *)
+    [Auto] only acts when a repository was supplied. A repository's
+    [oasis.yaml] can override the workspace mode and supplies setup, env and
+    review rules. *)
 let resolve_worktree = fun (state : state) ~thread_id ~source_repo ->
   let config = Sync.Atomic.get state.config in
   let existing = Oasis_thread.get state.threads thread_id in
@@ -323,41 +351,82 @@ let resolve_worktree = fun (state : state) ~thread_id ~source_repo ->
               Error "workspace.mode = worktree 需要 X-Oasis-Source-Repo 指向一个 git 仓库"
           | _ -> Ok None)
       | Some repo -> (
-          match config.Oasis_config.workspace_mode with
-          | Oasis_config.Dir -> Ok None
-          | Oasis_config.Auto when not (Oasis_git.is_repo repo) -> Ok None
-          | Oasis_config.Worktree | Oasis_config.Auto ->
-              let mismatch =
-                match existing with
-                | Some th when not (String.is_empty th.Oasis_thread.source_repo) ->
-                    not (same_path repo th.Oasis_thread.source_repo)
-                | _ -> false
-              in
-              if mismatch then
-                Error
-                  ("这个对话已经绑定到 "
-                  ^ (match existing with Some th -> th.Oasis_thread.source_repo | None -> repo)
-                  ^ "，不能再换成 " ^ repo)
+          match Oasis_git.abs_dir repo with
+          | Error e -> (
+              match config.Oasis_config.workspace_mode with
+              | Oasis_config.Worktree -> Error ("source repository: " ^ e)
+              | _ -> Ok None)
+          | Ok repo ->
+              if not (Oasis_git.is_repo repo) then
+                (match config.Oasis_config.workspace_mode with
+                 | Oasis_config.Worktree ->
+                     Error ("not a git repository: " ^ repo)
+                 | _ -> Ok None)
               else
-                match
-                  Oasis_git.create_worktree
-                    ~worktree_root:config.Oasis_config.worktree_root
-                    ~source_repo:repo ~thread_id ()
-                with
-                | Error e -> Error e
-                | Ok info ->
-                    Oasis_thread.set_git state.threads ~id:thread_id
-                      ~source_repo:info.Oasis_git.source_repo
-                      ~worktree_path:info.Oasis_git.worktree_path
-                      ~branch:info.Oasis_git.branch
-                      ~base_ref:info.Oasis_git.base_ref;
-                    Oasis_thread.save state.threads ~path:(threads_file state);
-                    Ok
-                      (Some
-                         ( info.Oasis_git.source_repo,
-                           info.Oasis_git.worktree_path,
-                           info.Oasis_git.branch,
-                           info.Oasis_git.base_ref ))))
+                match Oasis_git.head_commit repo with
+                | Error e -> Error ("cannot read HEAD: " ^ e)
+                | Ok base -> (
+                    match load_repo_rules ~source_repo:repo ~rev:base with
+                    | Error e -> Error e
+                    | Ok rules ->
+                        let mode = repo_workspace_mode config rules in
+                        (match mode with
+                         | Oasis_config.Dir -> Ok None
+                         | Oasis_config.Worktree | Oasis_config.Auto ->
+                             let mismatch =
+                               match existing with
+                               | Some th when not (String.is_empty th.Oasis_thread.source_repo) ->
+                                   not (same_path repo th.Oasis_thread.source_repo)
+                               | _ -> false
+                             in
+                             if mismatch then
+                               Error
+                                 ("这个对话已经绑定到 "
+                                 ^ (match existing with
+                                    | Some th -> th.Oasis_thread.source_repo
+                                    | None -> repo)
+                                 ^ "，不能再换成 " ^ repo)
+                             else
+                               match
+                                 Oasis_git.create_worktree
+                                   ~worktree_root:config.Oasis_config.worktree_root
+                                   ~source_repo:repo ~base_ref:base ~thread_id ()
+                               with
+                               | Error e -> Error e
+                               | Ok info ->
+                                   let setup_status =
+                                     if List.is_empty rules.Oasis_repo.rp_setup then "none"
+                                     else if config.Oasis_config.run_repo_hooks then "running"
+                                     else "pending"
+                                   in
+                                   Oasis_thread.set_git state.threads ~id:thread_id
+                                     ~source_repo:info.Oasis_git.source_repo
+                                     ~worktree_path:info.Oasis_git.worktree_path
+                                     ~branch:info.Oasis_git.branch
+                                     ~base_ref:info.Oasis_git.base_ref;
+                                   Oasis_thread.set_repo state.threads ~id:thread_id
+                                     ~rules ~commit:base ~setup_status;
+                                   Oasis_thread.save state.threads ~path:(threads_file state);
+                                   if
+                                     config.Oasis_config.run_repo_hooks
+                                     && not (List.is_empty rules.Oasis_repo.rp_setup)
+                                   then (
+                                     let result =
+                                       run_repo_hooks
+                                         ~cwd:info.Oasis_git.worktree_path
+                                         ~rules ~timeout_s:repo_hook_timeout_s
+                                     in
+                                     Oasis_thread.finish_setup state.threads
+                                       ~id:thread_id
+                                       ~status:(if result.Oasis_hook.hr_ok then "ok" else "failed")
+                                       ~output:result.Oasis_hook.hr_output;
+                                     Oasis_thread.save state.threads ~path:(threads_file state));
+                                   Ok
+                                     (Some
+                                        ( info.Oasis_git.source_repo,
+                                          info.Oasis_git.worktree_path,
+                                          info.Oasis_git.branch,
+                                          info.Oasis_git.base_ref ))))))
 
 (** Headers worth replaying when a follow-up waited in the queue. The thread
     id is added by the scheduler; a stale resume id is not kept because the
@@ -606,10 +675,24 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
           | Some (_, path, _, _) -> Some path
           | None -> None
         in
+        let thread_now =
+          match Oasis_thread.get state.threads thread_id with
+          | Some th -> Some th
+          | None -> prior
+        in
+        let prefer =
+          if String.equal last_mode "agent" && not (String.is_empty last_executor) then
+            Some last_executor
+          else
+            match thread_now with
+            | Some th when not (String.is_empty th.Oasis_thread.repo_rules.Oasis_repo.rp_agent) ->
+                Some th.Oasis_thread.repo_rules.Oasis_repo.rp_agent
+            | _ -> None
+        in
         handle_chat_agent ?pinned:pinned_agent ?resume:resume_sid
-          ?prefer:(if String.equal last_mode "agent" && not (String.is_empty last_executor) then Some last_executor else None)
-          ?thread:prior ~thread_id ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id) ?workdir:requested_workdir
-          ?worktree:worktree_path
+          ?prefer ?thread:thread_now ~thread_id
+          ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id)
+          ?workdir:requested_workdir ?worktree:worktree_path
           state ctx body ~category ~stream_requested ~request_id
   else
   let decision =

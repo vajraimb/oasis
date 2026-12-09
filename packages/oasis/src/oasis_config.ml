@@ -121,6 +121,7 @@ type t = {
   workspace_dir: string;  (** per-task agent workdirs; "" = <data_dir>/workspaces *)
   workspace_mode: workspace_mode;  (** dir | worktree | auto; default dir *)
   worktree_root: string;  (** parent directory for per-thread git worktrees *)
+  run_repo_hooks: bool;  (** run oasis.yaml setup/archive automatically; default false *)
   auth_token_env: string option;
   notify: notify;
   approval: approval;
@@ -334,6 +335,7 @@ let parse_agent = fun fields ->
           env_passthrough =
             field fields "env_passthrough" |> Option.and_then ~fn:str_list
             |> Option.unwrap_or ~default:[];
+          extra_env = [];
           resume_args =
             field fields "resume_args" |> Option.and_then ~fn:str_list
             |> Option.unwrap_or ~default:[];
@@ -406,6 +408,10 @@ let load = fun path ->
                 field workspace_fields "worktree_root" |> Option.and_then ~fn:Toml.get_string
                 |> Option.map ~fn:expand
                 |> Option.unwrap_or ~default:(home () ^ "/worktrees")
+              in
+              let run_repo_hooks =
+                field workspace_fields "run_repo_hooks" |> Option.and_then ~fn:get_bool_like
+                |> Option.unwrap_or ~default:false
               in
               let notify_fields =
                 field fields "notify" |> Option.and_then ~fn:Toml.get_table
@@ -605,6 +611,7 @@ let load = fun path ->
                     workspace_dir;
                     workspace_mode;
                     worktree_root;
+                    run_repo_hooks;
                     auth_token_env;
                     notify;
                     approval;
