@@ -243,7 +243,7 @@ daily 语义）是**每 30s 烧一次请求并污染时延 EMA**。0.3 区分三
 | `POST /v1/chat/completions` | OpenAI 兼容（流式 SSE / 非流式）；头 `X-Oasis-Category` `X-Oasis-Goal` `X-Oasis-Mode` `X-Oasis-Session`；可选 `X-Oasis-Source`（来源标签，默认 `api`）、`X-Oasis-Client-Ref`（原样回显在 `task_started`，供控制台关联自己发起的请求）、`X-Oasis-Agent`（指定 agent）、`X-Oasis-Committee`（委员会成员，§2.4）、`X-Oasis-Thread`（续接对话，§2.6.2；响应头回传本轮所属的对话 id） |
 | `GET /v1/models` | KB 模型列表 |
 | `POST /mcp` | MCP（JSON-RPC 2.0 / Streamable HTTP 简化）11 工具：oasis_ask、oasis_agent_task、oasis_task_status、oasis_status、oasis_decisions、oasis_send_message、oasis_check_inbox、oasis_ask_user（可持久化 gate）、oasis_activity、oasis_agents、oasis_models |
-| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate 的「需要你」列表）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
+| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate 的「需要你」列表）、**notify**（通知通道 + 最近投递结果）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/notify/test`（发测试通知）、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
 | `WS /ws` | 实时推送：decision + 事件流（task_started → routed → attempt_started → attempt_finished → **[0.3 新增]** handoff → task_done，以及 agent 的 `agent_step`） |
 | `GET /` | 控制台（§2.6）：工作台（任务列表 / 任务详情 / 需要你处理 + 资源）与诊断页（账户明细、原始决策、过程图、agent 盘点、会话活动、收件箱） |
 
@@ -377,6 +377,32 @@ zcode / dsh / grok 断连都不算配额。
 - 控制台任务列表顶部有「需要你」卡片和筛选；详情显示 gate 问题、可选答案、回答框和排队列表；
   续接框在当前轮运行时不再禁用，而是提示「发送会排队」。
 
+#### 2.6.7 「需要你」触达
+
+gate 打开时（`oasis_ask_user`），以及网关启动时仍有 open gate 的对话，会发一次通知。
+**只发对话标题和提问 agent，不发问题正文。**
+
+- macOS：`osascript display notification`，零依赖；没有 `/usr/bin/osascript` 时静默跳过。
+- ntfy：`POST <ntfy_url>`，标题 `Oasis`、tag `bell`；`ntfy_token_env` 指向的环境变量非空时加 Bearer。
+- webhook：`POST <webhook_url>`，JSON
+  `{type:"needs_you", thread, gate, title, agent, state:"waiting_input", created_ms}`，同样不含正文。
+- 同一对话同一 gate 只发一次；`min_interval_s` 默认 30 秒，抑制短时间内的连续 gate。
+  重启后内存去重清空，会对仍在等待的 gate 再提醒一次。
+- `GET /api/notify` 返回启用状态、已配置通道和最近一次投递结果（不回显 URL/token）；
+  `POST /api/notify/test` 发一条测试通知。
+- 控制台诊断页有「需要你」通知卡片，可看通道和最近结果、发测试通知。
+  iOS 可继续轮询 `/api/needs`，或订阅同一个 ntfy topic。
+
+```toml
+[notify]
+enabled = true       # 总开关；默认开
+macos = true         # 默认开
+ntfy_url = ""        # 例如 https://ntfy.sh/<topic>
+ntfy_token_env = ""  # 可选，环境变量名
+webhook_url = ""     # 可选，http(s) 端点
+min_interval_s = 30
+```
+
 #### 2.6.5 网关重启与删除
 
 - agent 的进程组组长（perl）每 0.2s 检查父进程；网关一消失（重启、崩溃、kill -9）就杀掉 agent 整棵进程树，
@@ -414,6 +440,7 @@ spec 只约束**语义**：
 [server]          # host / port / data_dir（默认 ~/.oasis/data）/ [0.3] auth_token_env / workspace_dir（默认 ~/.oasis/workspaces）
                   # 路径支持 ~/ 写法；配置文件默认 $OASIS_HOME/oasis.toml（即 ~/.oasis/oasis.toml），首次运行自动生成
 [workspace]       # mode = "dir" | "worktree" | "auto"（默认 dir）/ worktree_root（默认 ~/.oasis/worktrees）
+[notify]          # enabled / macos / ntfy_url / ntfy_token_env / webhook_url / min_interval_s（见 2.6.7）
 [[models]]        # KB：name/tier/strengths/weaknesses/context/max_output/latency/价格(nano)
 [[accounts]]      # 见 2.2；protocol="anthropic" 走适配器；thinking="disabled" 关思考
                   # [0.3] supports_prefill = true|false（默认 anthropic=true, openai=false）

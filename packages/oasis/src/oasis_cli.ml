@@ -556,6 +556,7 @@ let run_self_test = fun () ->
                 server_port = 0;
                 data_dir = "./.oasis-selftest-data";
                 auth_token_env = None;
+                notify = Oasis.Config.default_notify;
                 workspace_dir = "";
                 workspace_mode = Oasis.Config.Dir;
                 worktree_root = "./.oasis-selftest-data/worktrees";

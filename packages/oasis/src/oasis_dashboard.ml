@@ -463,6 +463,7 @@ body.resizing{cursor:col-resize;user-select:none}
 
 <section class="diag" id="view-diag">
   <div class="card" style="margin-bottom:12px"><h3>应用里看到的用量</h3><div id="app-usage-box" style="font-size:12px;line-height:1.8"></div></div>
+  <div class="card" style="margin-bottom:12px"><h3>「需要你」通知 <span><button class="sbtn" onclick="testNotify()">发一条测试通知</button><button class="sbtn" onclick="refreshNotify()">刷新</button></span></h3><div id="notify-box" style="font-size:12px;line-height:1.8"></div></div>
   <div class="grid">
     <div class="card"><h3>账户明细</h3><div style="overflow-x:auto"><table class="dt-table" id="acc-table"></table></div></div>
     <div class="card"><h3>原始路由决策 <span class="dim">最近 20 条 + 实时</span></h3><div id="log"></div></div>
@@ -2098,7 +2099,26 @@ async function refreshAppUsage() {
   if (data.unread) head += '<div class="dim">' + esc(data.unread) + ' 也开着，但辅助功能树超时，画面读不到。</div>';
   box.innerHTML = head + rows.join('');
 }
-function refreshDiag() { renderAccTable(); refreshDecisions(); refreshAgentsDiag(); refreshActivity(); refreshInbox(); refreshAppUsage(); }
+async function refreshNotify() {
+  const box = $('notify-box');
+  if (!box) return;
+  let d;
+  try { d = await (await fetch('/api/notify')).json(); }
+  catch (e) { box.innerHTML = '<span class="dim">读不到</span>'; return; }
+  const channels = [d.macos ? 'macOS' : '', d.ntfy_configured ? 'ntfy' : '', d.webhook_configured ? 'webhook' : ''].filter(Boolean);
+  const last = (d.last || []).map(r => '<span class="pill ' + (r.ok ? 'ok' : 'failed') + '">' + esc(r.channel) + '</span> <span class="muted">' + esc(r.detail || '') + '</span>').join(' ');
+  box.innerHTML =
+    (d.enabled ? '<span class="pill ok">已启用</span>' : '<span class="pill">已关闭</span>') +
+    ' <span class="muted">' + (channels.length ? channels.join(' · ') : '没有配置通道') + '</span>' +
+    (d.last_at_ms ? '<div class="muted">上次 ' + esc(fmtClock(d.last_at_ms)) + '：' + (last || '没有结果') + '</div>' : '<div class="dim">还没有发过通知。agent 打开 gate 时会通知一次。</div>') +
+    '<div class="dim">只发对话标题和 agent 名，不发问题正文。macOS 用 osascript；ntfy / webhook 在 oasis.toml 的 [notify] 里配置。</div>';
+}
+async function testNotify() {
+  await fetch('/api/notify/test', { method: 'POST' });
+  toast('已发测试通知');
+  setTimeout(refreshNotify, 1200);
+}
+function refreshDiag() { renderAccTable(); refreshDecisions(); refreshAgentsDiag(); refreshActivity(); refreshInbox(); refreshAppUsage(); refreshNotify(); }
 
 const NS = 'http://www.w3.org/2000/svg';
 const graphBox = $('graph-box');
