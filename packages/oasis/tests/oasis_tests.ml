@@ -7537,7 +7537,7 @@ let tests =
     case ~size:Test.Large "gateway: committee can include an agent" test_gateway_committee_includes_agent;
     case ~size:Test.Large "gateway: committee uses the requested workdir" test_committee_uses_requested_workdir;
     case ~size:Test.Large "gateway: committee drops a seat that misses its deadline" test_gateway_committee_seat_timeout;
-    case "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
+    case ~size:Test.Large "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
     case ~size:Test.Large "agent: tree dies with the gateway" test_agent_dies_with_gateway;
     case "thread: running turns become interrupted on restart" test_thread_marks_interrupted_turns;
     case "thread: gate first answer wins" test_thread_gate_first_answer_wins;
