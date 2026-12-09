@@ -23,6 +23,16 @@ type turn = {
   finished_ms: int;
 }
 
+type review_comment = {
+  review_id: string;
+  path: string;
+  line: int;
+  side: string;  (** "new" (the diff's right side) or "old" *)
+  body: string;
+  created_ms: int;
+  resolved: bool;
+}
+
 type thread = {
   id: string;
   title: string;
@@ -33,6 +43,11 @@ type thread = {
   members: string list;  (** committee members of the last committee turn *)
   workspace: string;  (** workspace id once an agent ran here; "" = none yet *)
   workdir: string;  (** explicit directory for later agent turns; "" = the workspace id *)
+  source_repo: string;  (** git repository this thread is bound to; "" = none *)
+  worktree_path: string;  (** worktree used by this thread; "" = none *)
+  branch: string;  (** oasis/<thread-id> when a worktree exists *)
+  base_ref: string;  (** commit the worktree was created from, not a branch name *)
+  reviews: review_comment list;  (** line comments, oldest first *)
 }
 
 type t = (string, thread) ConcurrentHashMap.t
@@ -61,7 +76,22 @@ let ensure = fun (t : t) ~id ~title ->
     | None ->
         let now = now_ms () in
         ConcurrentHashMap.Insert
-          ({ id; title; created_ms = now; updated_ms = now; turns = []; sessions = []; members = []; workspace = ""; workdir = "" }, ()))
+          ({
+             id;
+             title;
+             created_ms = now;
+             updated_ms = now;
+             turns = [];
+             sessions = [];
+             members = [];
+             workspace = "";
+             workdir = "";
+             source_repo = "";
+             worktree_path = "";
+             branch = "";
+             base_ref = "";
+             reviews = [];
+           }, ()))
 
 let append_turn = fun (t : t) ~id (turn : turn) ->
   let turn = { turn with answer = Oasis_steps.clip turn.answer max_answer } in
@@ -103,6 +133,39 @@ let set_members = fun (t : t) ~id ~members -> update t ~id ~fn:(fun th -> { th w
 let set_workspace = fun (t : t) ~id ~workspace -> update t ~id ~fn:(fun th -> { th with workspace })
 
 let set_workdir = fun (t : t) ~id ~workdir -> update t ~id ~fn:(fun th -> { th with workdir })
+
+let set_git = fun (t : t) ~id ~source_repo ~worktree_path ~branch ~base_ref ->
+  update t ~id ~fn:(fun th -> { th with source_repo; worktree_path; branch; base_ref })
+
+let add_reviews = fun (t : t) ~id comments ->
+  update t ~id ~fn:(fun th ->
+    let existing = List.map th.reviews ~fn:(fun r -> r.review_id) in
+    let added =
+      List.enumerate comments
+      |> List.map ~fn:(fun (i, (path, line, side, body)) ->
+             let base = "rv-" ^ Int.to_string (now_ms ()) ^ "-" ^ Int.to_string (List.length existing + i + 1) in
+             let rec fresh n =
+               let candidate = if n = 0 then base else base ^ "-" ^ Int.to_string n in
+               if List.any existing ~fn:(String.equal candidate) then fresh (n + 1) else candidate
+             in
+             {
+               review_id = fresh 0;
+               path;
+               line;
+               side;
+               body;
+               created_ms = now_ms ();
+               resolved = false;
+             })
+    in
+    { th with reviews = th.reviews @ added })
+
+let resolve_reviews = fun (t : t) ~id ~review_ids ->
+  update t ~id ~fn:(fun th ->
+    { th with reviews = List.map th.reviews ~fn:(fun r -> if List.any review_ids ~fn:(String.equal r.review_id) then { r with resolved = true } else r) })
+
+let has_running_turn = fun (th : thread) ->
+  List.any th.turns ~fn:(fun (x : turn) -> String.equal x.status "running")
 
 (** Workspace for the next agent turn. Threads whose agents already ran
     before workspaces existed keep running where their CLI sessions live. *)
@@ -158,6 +221,20 @@ let turn_json = fun (x : turn) ->
       ("finished_ms", Json.int x.finished_ms);
     ]
 
+let review_json = fun (r : review_comment) ->
+  Json.obj
+    [
+      ("id", Json.string r.review_id);
+      ("path", Json.string r.path);
+      ("line", Json.int r.line);
+      ("side", Json.string r.side);
+      ("body", Json.string r.body);
+      ("created_ms", Json.int r.created_ms);
+      ("resolved", Json.bool r.resolved);
+    ]
+
+let reviews_json = fun (th : thread) -> Json.array (List.map th.reviews ~fn:review_json)
+
 let to_json = fun (th : thread) ->
   Json.obj
     [
@@ -170,6 +247,11 @@ let to_json = fun (th : thread) ->
       ("members", Json.array (List.map th.members ~fn:Json.string));
       ("workspace", Json.string th.workspace);
       ("workdir", Json.string th.workdir);
+      ("source_repo", Json.string th.source_repo);
+      ("worktree_path", Json.string th.worktree_path);
+      ("branch", Json.string th.branch);
+      ("base_ref", Json.string th.base_ref);
+      ("reviews", reviews_json th);
     ]
 
 let summary_json = fun (th : thread) ->
@@ -225,6 +307,24 @@ let of_json = fun (j : Json.t) ->
           |> List.filter_map ~fn:Json.get_string;
         workspace = s j "workspace";
         workdir = s j "workdir";
+        source_repo = s j "source_repo";
+        worktree_path = s j "worktree_path";
+        branch = s j "branch";
+        base_ref = s j "base_ref";
+        reviews =
+          Json.get_field "reviews" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
+          |> List.map ~fn:(fun r ->
+            {
+              review_id = s r "id";
+              path = s r "path";
+              line = i r "line";
+              side = (let v = s r "side" in if String.is_empty v then "new" else v);
+              body = s r "body";
+              created_ms = i r "created_ms";
+              resolved =
+                Json.get_field "resolved" r |> Option.and_then ~fn:Json.get_bool
+                |> Option.unwrap_or ~default:false;
+            });
       }
 
 let save = fun (t : t) ~path ->

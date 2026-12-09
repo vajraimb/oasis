@@ -48,8 +48,8 @@ button,select,textarea,input{font:inherit;color:inherit}
 .seg button:last-child{border-right:0}
 .seg button.on{background:var(--line);color:var(--text)}
 select{background:var(--bg);border:1px solid var(--line2);border-radius:6px;padding:6px 8px;outline:none}
-#workdir{background:var(--bg);border:1px solid var(--line2);border-radius:6px;padding:6px 8px;outline:none;min-width:180px;max-width:280px;font-family:var(--mono);font-size:12px}
-#workdir:focus{border-color:var(--accent)}
+#workdir,#repo{background:var(--bg);border:1px solid var(--line2);border-radius:6px;padding:6px 8px;outline:none;min-width:180px;max-width:280px;font-family:var(--mono);font-size:12px}
+#workdir:focus,#repo:focus{border-color:var(--accent)}
 .run{background:var(--accent);border:0;color:#fff;border-radius:6px;padding:7px 14px;font-weight:600;cursor:pointer;white-space:nowrap}
 .run:hover{background:var(--accent2)}
 .run:disabled{opacity:.5;cursor:default}
@@ -171,6 +171,29 @@ body.resizing{cursor:col-resize;user-select:none}
 .fview{padding:12px 20px}
 .fview .h{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--muted);margin-bottom:8px}
 .fview pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;line-height:1.5;margin:0}
+/* changes + line review */
+.diffwrap{padding:0 0 16px}
+.diffhead{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:10px 20px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.diffhead .mono{color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+.diffbar{display:flex;gap:8px;align-items:center;padding:8px 20px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:2}
+.diff{font-family:var(--mono);font-size:12px;line-height:1.55;overflow:auto;border-bottom:1px solid var(--line)}
+.diff .fl{padding:7px 20px;background:var(--panel2);border-top:1px solid var(--line);border-bottom:1px solid var(--line);color:var(--text);font-weight:600}
+.diff .dl{display:grid;grid-template-columns:44px 44px minmax(0,1fr) 24px;min-height:20px}
+.diff .dl.add{background:rgba(63,185,80,.10)}
+.diff .dl.del{background:rgba(248,81,73,.10)}
+.diff .dl.hunk{background:rgba(56,139,253,.10);color:var(--accent)}
+.diff .ln{color:var(--dim);text-align:right;padding:0 6px;user-select:none;font-size:11px}
+.diff .tx{white-space:pre-wrap;word-break:break-word;padding:0 8px}
+.diff .plusln{opacity:0;border:0;background:none;color:var(--accent);cursor:pointer;font-size:15px;line-height:1;padding:0}
+.diff .dl:hover .plusln{opacity:1}
+.diff .rc{margin:2px 20px 2px 96px;padding:5px 8px;border-left:2px solid var(--accent);background:var(--panel2);font-size:12px;color:var(--muted)}
+.diff .rc b{color:var(--text);font-weight:600}
+.diff .rc .resolved{color:var(--dim);text-decoration:line-through}
+.diff .rc button{border:0;background:none;color:var(--accent);cursor:pointer;font-size:11px;padding:0 4px}
+.diff .pending{border-left-color:var(--warn)}
+.diff .trunc{padding:8px 20px;color:var(--warn);font-size:12px}
+.diff .untracked{padding:10px 20px;border-top:1px solid var(--line);font-size:12px}
+.diff .untracked .mono{color:var(--text)}
 .turnblk{border-bottom:1px solid var(--line);padding:14px 20px}
 .turnblk .meta{font-size:12px;color:var(--muted);display:flex;gap:10px;align-items:center}
 .turnblk .q{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:6px;padding:8px 11px;white-space:pre-wrap;word-break:break-word;margin:8px 0 10px;font-size:13px}
@@ -278,15 +301,15 @@ body.resizing{cursor:col-resize;user-select:none}
   #view-work .cmd:focus-within{border-top-color:var(--accent)}
   #view-work:has(#followbar.on) .cmd{display:none}
   #view-work .cmd textarea{order:2;flex:1;width:auto;min-width:0;height:34px;min-height:34px;max-height:34px;margin:0;padding:6px 12px;border:1px solid var(--line2);border-radius:17px;background:var(--bg);resize:none;overflow-x:hidden;overflow-y:auto;line-height:22px}
-  .cmd textarea,.follow textarea,select,.diag input,#workdir{font-size:16px}
+  .cmd textarea,.follow textarea,select,.diag input,#workdir,#repo{font-size:16px}
   .run kbd,.follow kbd{display:none}
   .opts{display:contents}
   #cmd-more{order:1}
   #cmd-sum{order:3;max-width:72px}
   #run{order:4}
-  #category,#goal,#picker > *,.opts .seg,#workdir{display:none}
-  .cmd.more #category,.cmd.more #goal,.cmd.more #picker > *,.cmd.more #workdir{display:block;order:0;flex:1 0 100%;width:100%;min-width:0;min-height:40px}
-  .cmd.more #workdir{max-width:none}
+  #category,#goal,#picker > *,.opts .seg,#workdir,#repo{display:none}
+  .cmd.more #category,.cmd.more #goal,.cmd.more #picker > *,.cmd.more #workdir,.cmd.more #repo{display:block;order:0;flex:1 0 100%;width:100%;min-width:0;min-height:40px}
+  .cmd.more #workdir,.cmd.more #repo{max-width:none}
   .cmd.more .seg{display:flex;order:0;flex:1 0 100%}
   .cmd.more .seg button{flex:1;padding:8px 0}
   .cmd.more #picker > .msel > button{width:100%;text-align:left}
@@ -370,6 +393,7 @@ body.resizing{cursor:col-resize;user-select:none}
         <option value="cheapest">最省钱</option>
       </select>
       <input id="workdir" type="text" placeholder="Agent 工作目录（可选）" title="绝对路径，例如 /Users/vajra/proj 或 ~/proj。留空则每个任务用自己的目录。问答和委员会不会用到它。" spellcheck="false" autocomplete="off">
+      <input id="repo" type="text" placeholder="Git 源仓库（可选）" title="绝对路径。绑定后本对话在独立 worktree 和 oasis/&lt;thread&gt; 分支里执行；留空则用普通工作目录。需要 config 的 workspace.mode 为 auto 或 worktree。" spellcheck="false" autocomplete="off">
       <button class="plus phone-only" id="cmd-more" type="button" aria-label="选项" aria-expanded="false">+</button>
       <button class="sum phone-only" id="cmd-sum" type="button">自动</button>
       <button class="run" id="run" aria-label="运行">运行<kbd style="color:#dbe4ff;border-color:rgba(255,255,255,.3)">⌘↵</kbd></button>
@@ -493,7 +517,8 @@ document.querySelectorAll('.tab').forEach(b => b.onclick = () => {
 /* ---------- state ---------- */
 const S = { routeFold: localStorage.getItem('oasis_route_fold') === '1', tasks: [], sel: null, detail: null, filter: 'all', dirtyList: true, dirtyDetail: false,
             localAnswers: {}, refs: {}, pendingRef: null, detailTab: 'trace', openTools: new Set(), openText: new Set(),
-            threads: [], selKey: null, selThread: null, thread: null, external: [], ext: null };
+            threads: [], selKey: null, selThread: null, thread: null, external: [], ext: null,
+            git: null, diff: null, reviews: [], pendingReviews: [] };
 
 /* ---------- command bar ---------- */
 let mode = '';
@@ -528,6 +553,8 @@ function syncSum() {
   if (g.value !== 'balanced' && g.selectedOptions[0]) bits.push(g.selectedOptions[0].textContent);
   const wd = ($('workdir').value || '').trim().replace(/\/+$/, '');
   if (wd) bits.push(wd.split('/').pop() || wd);
+  const repo = ($('repo').value || '').trim().replace(/\/+$/, '');
+  if (repo) bits.push('git:' + (repo.split('/').pop() || repo));
   el.textContent = bits.join(' · ');
 }
 function setMore(on) {
@@ -599,6 +626,10 @@ const wdEl = $('workdir');
 wdEl.value = localStorage.getItem('oasis_workdir') || '';
 wdEl.addEventListener('change', () => { localStorage.setItem('oasis_workdir', wdEl.value.trim()); syncSum(); });
 wdEl.addEventListener('input', syncSum);
+const repoEl = $('repo');
+repoEl.value = localStorage.getItem('oasis_repo') || '';
+repoEl.addEventListener('change', () => { localStorage.setItem('oasis_repo', repoEl.value.trim()); syncSum(); });
+repoEl.addEventListener('input', syncSum);
 syncSum();
 $('cmd-more').onclick = e => { e.stopPropagation(); setMore(!$('cmd').classList.contains('more')); };
 $('cmd-sum').onclick = () => setMore(true);
@@ -677,6 +708,8 @@ async function send(text, extra, stream) {
   }, extra);
   const wd = ($('workdir').value || '').trim();
   if (wd && !headers['X-Oasis-Workdir']) { headers['X-Oasis-Workdir'] = wd; localStorage.setItem('oasis_workdir', wd); }
+  const repo = ($('repo').value || '').trim();
+  if (repo && !headers['X-Oasis-Source-Repo']) { headers['X-Oasis-Source-Repo'] = repo; localStorage.setItem('oasis_repo', repo); }
   try {
     const res = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify({ model: null, messages: [{ role: 'user', content: text }], stream }) });
     if (!res.ok || !res.body) {
@@ -807,7 +840,7 @@ function select(key) {
     return;
   }
   S.ext = null;
-  if (S.selKey !== key) { S.openTools.clear(); S.openText.clear(); S.thread = null; }
+  if (S.selKey !== key) { S.openTools.clear(); S.openText.clear(); S.thread = null; S.git = null; S.diff = null; S.reviews = []; S.pendingReviews = []; }
   S.selKey = key;
   S.selThread = r.thread || null;
   S.sel = r.last ? r.last.id : null;
@@ -880,8 +913,138 @@ async function loadThread() {
   try {
     const r = await fetch('/api/thread?id=' + encodeURIComponent(S.selThread));
     S.thread = r.ok ? await r.json() : null;
-    if (S.detailTab === 'conv' || !S.detail) renderDetail(false); else syncFollow();
+    if (S.detailTab === 'conv' || S.detailTab === 'diff' || !S.detail) renderDetail(false); else syncFollow();
   } catch (e) {}
+}
+async function loadGit() {
+  const id = S.selThread;
+  if (!id) return;
+  S.git = null; S.diff = null;
+  try {
+    const gr = await fetch('/api/workspace/git?thread=' + encodeURIComponent(id));
+    S.git = gr.ok ? await gr.json() : { is_git: false, error: '读取 git 信息失败' };
+    if (S.git && S.git.is_git) {
+      const dr = await fetch('/api/workspace/diff?thread=' + encodeURIComponent(id));
+      S.diff = dr.ok ? await dr.json() : { error: '读取 diff 失败' };
+      const rr = await fetch('/api/thread/review?thread=' + encodeURIComponent(id));
+      S.reviews = rr.ok ? ((await rr.json()).reviews || []) : [];
+    } else { S.diff = null; S.reviews = []; }
+  } catch (e) { S.git = { is_git: false, error: '读取 git 信息失败' }; }
+  renderDetail(false);
+}
+function reviewKey(path, line, side) { return path + ':' + line + ':' + side; }
+function renderDiff() {
+  const g = S.git;
+  if (!g) return '<div class="empty">加载变更…</div>';
+  if (g.error) return '<div class="empty">' + esc(g.error) + '</div>';
+  if (!g.is_git) return '<div class="empty">这个对话没有绑定 git 仓库</div>';
+  const d = S.diff;
+  if (!d) return '<div class="empty">读取 diff…</div>';
+  if (d.error) return '<div class="empty">' + esc(d.error) + '</div>';
+  const byKey = {};
+  (S.reviews || []).forEach(r => {
+    const k = reviewKey(r.path, r.line, r.side);
+    if (!byKey[k]) byKey[k] = [];
+    byKey[k].push(r);
+  });
+  const pendingByKey = {};
+  (S.pendingReviews || []).forEach((r, i) => {
+    const k = reviewKey(r.path, r.line, r.side);
+    if (!pendingByKey[k]) pendingByKey[k] = [];
+    pendingByKey[k].push({ r, i });
+  });
+  const head = '<div class="diffhead"><span>仓库</span><span class="mono" title="' + esc(g.source_repo) + '">' + esc(g.source_repo) + '</span>' +
+    '<span>分支</span><span class="mono">' + esc(g.branch) + '</span>' +
+    '<span>基线</span><span class="mono">' + esc((g.base_ref || '').slice(0, 12)) + '</span>' +
+    '<span>worktree</span><span class="mono" title="' + esc(g.worktree) + '">' + esc(g.worktree) + '</span></div>';
+  const bar = '<div class="diffbar"><button class="sbtn" id="rv-submit" type="button"' + (S.pendingReviews.length ? '' : ' disabled') + '>提交评审' + (S.pendingReviews.length ? '（' + S.pendingReviews.length + '）' : '') + '</button>' +
+    '<span class="dim">点新增/上下文行右侧的 + 写评论；提交后作为下一轮交给同一个 agent，仍在同一个 worktree。</span></div>';
+  const lines = String(d.diff || '').split('\n');
+  let oldNo = 0, newNo = 0, cur = '', html = '', sawFile = false;
+  const commentsHtml = (path, line, side) => {
+    const k = reviewKey(path, line, side);
+    let out = '';
+    (byKey[k] || []).forEach(r => {
+      out += '<div class="rc' + (r.resolved ? ' resolved' : '') + '"><b>' + esc(r.path) + ':' + r.line + '</b> ' + esc(r.body) +
+        (r.resolved ? '' : ' <button type="button" data-rv="' + esc(r.id) + '">标为已处理</button>') + '</div>';
+    });
+    (pendingByKey[k] || []).forEach(x => {
+      out += '<div class="rc pending"><b>待提交</b> ' + esc(x.r.body) + ' <button type="button" data-pending="' + x.i + '">移除</button></div>';
+    });
+    return out;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('+++ ')) {
+      let p = line.slice(4).trim();
+      if (p.startsWith('b/')) p = p.slice(2);
+      if (p === '/dev/null') continue;
+      cur = p; sawFile = true;
+      html += '<div class="fl">' + esc(cur) + '</div>';
+      continue;
+    }
+    if (line.startsWith('--- ') || line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('new file mode ') || line.startsWith('deleted file mode ') || line.startsWith('similarity index ') || line.startsWith('rename ')) continue;
+    if (line.startsWith('@@')) {
+      const m = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) { oldNo = parseInt(m[1], 10); newNo = parseInt(m[2], 10); }
+      html += '<div class="dl hunk"><span class="ln"></span><span class="ln"></span><span class="tx">' + esc(line) + '</span><span></span></div>';
+      continue;
+    }
+    if (line === '\\ No newline at end of file') continue;
+    if (!cur || !line.length) continue;
+    if (line.startsWith('+')) {
+      newNo++;
+      html += '<div class="dl add"><span class="ln"></span><span class="ln">' + newNo + '</span><span class="tx">' + esc(line.slice(1)) + '</span>' +
+        '<button type="button" class="plusln" data-path="' + esc(cur) + '" data-line="' + newNo + '" data-side="new" title="在这行写评论">+</button></div>' +
+        commentsHtml(cur, newNo, 'new');
+    } else if (line.startsWith('-')) {
+      oldNo++;
+      html += '<div class="dl del"><span class="ln">' + oldNo + '</span><span class="ln"></span><span class="tx">' + esc(line.slice(1)) + '</span><span></span></div>' +
+        commentsHtml(cur, oldNo, 'old');
+    } else if (line.startsWith(' ')) {
+      oldNo++; newNo++;
+      html += '<div class="dl"><span class="ln">' + oldNo + '</span><span class="ln">' + newNo + '</span><span class="tx">' + esc(line.slice(1)) + '</span>' +
+        '<button type="button" class="plusln" data-path="' + esc(cur) + '" data-line="' + newNo + '" data-side="new" title="在这行写评论">+</button></div>' +
+        commentsHtml(cur, newNo, 'new');
+    }
+  }
+  if (!sawFile) html = '<div class="empty">没有未提交的变更</div>';
+  const untracked = (d.untracked && d.untracked.length)
+    ? '<div class="untracked"><div><b>未跟踪文件</b></div>' + d.untracked.map(p => '<div class="mono">' + esc(p) + '</div>').join('') + '</div>'
+    : '';
+  const status = d.status ? '<details class="untracked"><summary>git status --porcelain</summary><pre style="white-space:pre-wrap;margin:6px 0 0;font-size:11px;color:var(--muted)">' + esc(d.status) + '</pre></details>' : '';
+  return '<div class="diffwrap">' + head + bar + (d.truncated ? '<div class="trunc">diff 太大，已截断；请直接看 worktree。</div>' : '') +
+    '<div class="diff">' + html + '</div>' + untracked + status + '</div>';
+}
+async function submitReviews() {
+  if (!S.selThread || !S.pendingReviews.length) return;
+  try {
+    const r = await fetch('/api/thread/review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, comments: S.pendingReviews }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '提交评审失败'); return; }
+    S.pendingReviews = [];
+    toast('已交给 ' + j.agent + '：同一 worktree、同一会话继续');
+    S.dirtyList = true; S.dirtyDetail = true;
+    loadGit();
+  } catch (e) { toast('提交评审失败'); }
+}
+async function resolveReview(id) {
+  if (!S.selThread || !id) return;
+  try {
+    const r = await fetch('/api/thread/review/resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ thread: S.selThread, ids: [id] }) });
+    const j = await r.json();
+    if (!r.ok) { toast(j.error || '标记失败'); return; }
+    S.reviews = j.reviews || [];
+    renderDetail(false);
+  } catch (e) { toast('标记失败'); }
+}
+function addReview(path, line, side) {
+  const body = window.prompt('评论 ' + path + ':' + line, '');
+  if (!body || !body.trim()) return;
+  S.pendingReviews.push({ path, line: parseInt(line, 10), side, body: body.trim() });
+  renderDetail(false);
 }
 
 /* ---------- detail ---------- */
@@ -889,7 +1052,7 @@ function homeEmpty() {
   return '<div class="empty" style="margin:auto"><div class="desk-hint">选择左侧任务查看路由说明和执行过程<br><span class="dim" style="font-size:12px">快捷键：/ 输入 · j k 切换任务 · [ 任务栏 · \\ 侧栏</span></div><div class="phone-hint">在下方输入，开始一个任务<br><span class="dim">点「任务栏」看以前的对话</span></div></div>';
 }
 function clearSel(msg) {
-  S.sel = null; S.selKey = null; S.selThread = null; S.detail = null; S.thread = null; S.ws = null; S.wsFile = null; S.ext = null; S.extView = null;
+  S.sel = null; S.selKey = null; S.selThread = null; S.detail = null; S.thread = null; S.ws = null; S.wsFile = null; S.ext = null; S.extView = null; S.git = null; S.diff = null; S.reviews = []; S.pendingReviews = [];
   $('dbody').innerHTML = msg ? '<div class="empty" style="margin:auto">' + esc(msg) + '</div>' : homeEmpty();
   syncFollow();
 }
@@ -914,7 +1077,8 @@ async function deleteRow(key, quick) {
     S.tasks = S.tasks.filter(t => (t.thread || t.id) !== row.key);
     S.threads = S.threads.filter(t => t.id !== row.key);
     const kept = quick || (j.workspaces_kept && j.workspaces_kept.length);
-    const note = '已删除' + (j.stopped ? '（先停掉了正在执行的一轮）' : '') + (kept ? '，产出文件保留' : '');
+    const branch = j.branches_kept && j.branches_kept.length ? '，未合并分支保留：' + j.branches_kept.join(', ') : '';
+    const note = '已删除' + (j.stopped ? '（先停掉了正在执行的一轮）' : '') + (kept ? '，产出文件保留' : '') + branch;
     if (S.selKey === row.key) clearSel(note); else toast(note);
     renderList();
     S.dirtyList = true;
@@ -1058,6 +1222,12 @@ function renderExternal(scrollEnd) {
   const sc = box.querySelector('.scroll');
   if (sc) sc.scrollTop = scrollEnd ? sc.scrollHeight : keepTop;
 }
+function wireReviewControls(box) {
+  box.querySelectorAll('.plusln').forEach(b => b.onclick = () => addReview(b.dataset.path, b.dataset.line, b.dataset.side));
+  if ($('rv-submit')) $('rv-submit').onclick = submitReviews;
+  box.querySelectorAll('[data-rv]').forEach(b => b.onclick = () => resolveReview(b.dataset.rv));
+  box.querySelectorAll('[data-pending]').forEach(b => b.onclick = () => { S.pendingReviews.splice(parseInt(b.dataset.pending, 10), 1); renderDetail(false); });
+}
 function renderDetail(scrollEnd) {
   if (S.ext) { renderExternal(scrollEnd); return; }
   const d = S.detail;
@@ -1067,18 +1237,27 @@ function renderDetail(scrollEnd) {
     if (!S.selThread) return;
     const th = S.thread;
     const saved = th && th.turns ? th.turns.map(x => x.answer || '').filter(Boolean).join('\n\n') : '';
+    const gitThread = !!(th && (th.worktree_path || th.source_repo));
     S.pdfTitle = (th && th.title) || 'Oasis';
     S.pdfText = saved;
     if (!isPhone() || !saved) S.detailTab = S.detailTab === 'files' ? 'conv' : S.detailTab;
+    if (!gitThread && S.detailTab === 'diff') S.detailTab = 'conv';
+    if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
     const onFiles = isPhone() && S.detailTab === 'files' && !!saved;
+    const onDiff = S.detailTab === 'diff';
+    const showTabs = (isPhone() && saved) || gitThread;
+    const tabs = showTabs ? '<div class="dtabs">' +
+      '<button class="dtab' + (S.detailTab === 'conv' || (!onFiles && !onDiff) ? ' on' : '') + '" data-t="conv">对话</button>' +
+      (saved ? '<button class="dtab' + (onFiles ? ' on' : '') + '" data-t="files">产出</button>' : '') +
+      (gitThread ? '<button class="dtab' + (onDiff ? ' on' : '') + '" data-t="diff">变更</button>' : '') + '</div>' : '';
     box.innerHTML = '<div class="dhead"><div class="dtitle">' + esc(th ? th.title : '加载…') + '</div><div class="chips"><span>历史对话（网关重启前的记录，执行过程未保存）</span>' +
       (th ? '<span><b>' + th.turns.length + '</b> 轮</span>' : '') + '<span class="mono dim">' + esc(S.selThread) + '</span>' +
-      '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' +
-      (isPhone() && saved ? '<div class="dtabs"><button class="dtab' + (onFiles ? '' : ' on') + '" data-t="conv">对话</button><button class="dtab' + (onFiles ? ' on' : '') + '" data-t="files">产出</button></div>' : '') +
-      '<div class="scroll">' + (onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
+      '<button class="delbtn" id="del-btn" title="删除这个对话；可选是否同时删除产出文件">删除</button></div></div>' + tabs +
+      '<div class="scroll">' + (onDiff ? renderDiff() : onFiles ? pdfBar() : (saved && !isPhone() ? pdfBar() : '') + renderConversation(null)) + '</div>';
     $('del-btn').onclick = deleteSel;
     if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
     box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; renderDetail(false); });
+    wireReviewControls(box);
     const sc0 = box.querySelector('.scroll'); if (sc0 && scrollEnd) sc0.scrollTop = sc0.scrollHeight;
     return;
   }
@@ -1089,6 +1268,9 @@ function renderDetail(scrollEnd) {
   const tts = S.selThread ? ((threadRow(S.selThread) || { tasks: [] }).tasks) : [];
   const nTurns = Math.max(tts.length, S.thread ? S.thread.turns.length : 0);
   if (S.detailTab === 'conv' && nTurns < 2) S.detailTab = 'trace';
+  const gitThread = !!(S.thread && (S.thread.worktree_path || S.thread.source_repo));
+  if (!gitThread && S.detailTab === 'diff') S.detailTab = 'trace';
+  if (S.detailTab === 'diff' && !S.git) setTimeout(loadGit, 0);
   const ws = wsId();
   const ref = S.refs[d.id];
   const answer = (ref && S.localAnswers[ref]) || d.answer || '';
@@ -1124,8 +1306,9 @@ function renderDetail(scrollEnd) {
     '<div class="dtabs"><button class="dtab' + (S.detailTab === 'trace' ? ' on' : '') + '" data-t="trace">执行过程</button>' +
       '<button class="dtab' + (S.detailTab === 'answer' ? ' on' : '') + '" data-t="answer">输出</button>' +
       (nTurns > 1 ? '<button class="dtab' + (S.detailTab === 'conv' ? ' on' : '') + '" data-t="conv">对话 · ' + nTurns + ' 轮</button>' : '') +
-      (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') + '</div>' +
-    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
+      (ws || (isPhone() && answer) ? '<button class="dtab' + (S.detailTab === 'files' ? ' on' : '') + '" data-t="files">产出' + (S.ws && S.ws.id === ws && S.ws.files ? ' · ' + S.ws.files.length : '') + '</button>' : '') +
+      (gitThread ? '<button class="dtab' + (S.detailTab === 'diff' ? ' on' : '') + '" data-t="diff">变更</button>' : '') + '</div>' +
+    '<div class="scroll">' + (S.detailTab === 'trace' ? renderTimeline(d) : S.detailTab === 'conv' ? renderConversation(d) : S.detailTab === 'diff' ? renderDiff() : S.detailTab === 'files' ? renderFiles() : renderAnswer(answer, d)) + '</div>';
   if ($('route-tog')) $('route-tog').onclick = toggleRoute;
   if ($('del-btn')) $('del-btn').onclick = deleteSel;
   if ($('wd-chip')) $('wd-chip').onclick = () => copy(d.workdir);
@@ -1134,6 +1317,7 @@ function renderDetail(scrollEnd) {
   if ($('ws-close')) $('ws-close').onclick = () => { S.wsFile = null; renderDetail(false); };
   box.querySelectorAll('.files .f').forEach(el => el.onclick = () => openFile(el.dataset.p));
   box.querySelectorAll('.dtab').forEach(b => b.onclick = () => { S.detailTab = b.dataset.t; if (S.detailTab === 'conv') loadThread(); renderDetail(S.detailTab === 'trace' || S.detailTab === 'conv'); });
+  wireReviewControls(box);
   if ($('pdf-btn')) $('pdf-btn').onclick = downloadPdf;
   box.querySelectorAll('.tool .h').forEach(h => h.onclick = () => {
     const el = h.parentElement; el.classList.toggle('open');

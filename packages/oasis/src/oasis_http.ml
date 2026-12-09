@@ -105,7 +105,7 @@ let use_cors_with_auth = fun ctx ->
   |> Trail.put_resp_header ~name:"Access-Control-Allow-Methods" ~value:"GET, POST, OPTIONS"
   |> Trail.put_resp_header
     ~name:"Access-Control-Allow-Headers"
-    ~value:"Content-Type, Authorization, X-Oasis-Category, X-Oasis-Goal, X-Oasis-Mode, X-Oasis-Session, X-Oasis-Workdir, X-Oasis-Agent, X-Oasis-Thread, X-Oasis-Resume, X-Oasis-Committee"
+    ~value:"Content-Type, Authorization, X-Oasis-Category, X-Oasis-Goal, X-Oasis-Mode, X-Oasis-Session, X-Oasis-Workdir, X-Oasis-Source-Repo, X-Oasis-Agent, X-Oasis-Thread, X-Oasis-Resume, X-Oasis-Committee"
 
 let build_trail = fun (state : state) ->
   Trail.pipeline
@@ -150,6 +150,11 @@ let build_trail = fun (state : state) ->
           Trail.get "/api/threads" (handle_list_threads state);
           Trail.get "/api/thread" (handle_get_thread state);
           Trail.get "/api/workspace" (handle_workspace state);
+          Trail.get "/api/workspace/git" (handle_workspace_git state);
+          Trail.get "/api/workspace/diff" (handle_workspace_diff state);
+          Trail.get "/api/thread/review" (handle_list_reviews state);
+          Trail.post "/api/thread/review" (handle_post_review state);
+          Trail.post "/api/thread/review/resolve" (handle_resolve_reviews state);
           Trail.post "/api/thread/delete" (handle_delete state);
           Trail.get "/api/workspace/file" (handle_workspace_file state);
           Trail.get "/api/alerts" (handle_list_alerts state);

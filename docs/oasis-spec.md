@@ -305,6 +305,15 @@ agent 回答文字。路由说明与切换说明在服务端生成人话（"交�
   解析后的真实路径必须仍在该目录内（指向外面的符号链接拒绝）；列表跳过 `.git` `node_modules` 等，最多 500 个文件
 - 控制台：详情头部 📁 标签点一下复制目录路径；「产出 · n」页签列出文件（大小、修改时间），点文件看内容；
   任务完成时自动刷新；快捷键 `4`
+- **git 工作树（第一单）**：`[workspace] mode = "dir" | "worktree" | "auto"`，默认 `dir`（保持上面的普通目录行为）。
+  `worktree` 要求请求带 `X-Oasis-Source-Repo` 且是 git 仓库；`auto` 只在仓库存在时建工作树，否则仍用普通目录。
+  工作树在 `<worktree_root>/<thread-id>`（默认 `~/.oasis/worktrees`），分支 `oasis/<thread-id>`，基线记创建时的 commit。
+  对话新增 `source_repo` / `worktree_path` / `branch` / `base_ref` 字段；旧 `threads.json` 缺字段按空处理。
+- `GET /api/workspace/git?thread=` 返回绑定信息；`GET /api/workspace/diff?thread=` 返回从基线 commit 到当前工作树的
+  unified diff、`git status --porcelain` 和未跟踪文件（超限截断）。控制台详情新增「变更」页签。
+- `POST /api/thread/review` 存行级评论（path/line/side/body），并作为下一轮交给上一轮的同一个 agent，仍在同一工作树、
+  同一 CLI 会话；当前轮还在跑时返回 409，不打断它。`POST /api/thread/review/resolve` 标记评论已处理。
+- 删除工作树只执行 `git worktree remove`；未合并回基线的分支保留并在响应 `branches_kept` 里说明，不执行 `git branch -D`。
 - 限制：agent 仍可以按绝对路径写到别处，目录只是默认位置，不是沙箱
 
 #### 2.6.5 网关重启与删除
@@ -343,6 +352,7 @@ spec 只约束**语义**：
 ```toml
 [server]          # host / port / data_dir（默认 ~/.oasis/data）/ [0.3] auth_token_env / workspace_dir（默认 ~/.oasis/workspaces）
                   # 路径支持 ~/ 写法；配置文件默认 $OASIS_HOME/oasis.toml（即 ~/.oasis/oasis.toml），首次运行自动生成
+[workspace]       # mode = "dir" | "worktree" | "auto"（默认 dir）/ worktree_root（默认 ~/.oasis/worktrees）
 [[models]]        # KB：name/tier/strengths/weaknesses/context/max_output/latency/价格(nano)
 [[accounts]]      # 见 2.2；protocol="anthropic" 走适配器；thinking="disabled" 关思考
                   # [0.3] supports_prefill = true|false（默认 anthropic=true, openai=false）

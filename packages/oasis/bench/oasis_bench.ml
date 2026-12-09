@@ -49,6 +49,8 @@ let bench_config =
     data_dir = "./.oasis-bench-data";
     auth_token_env = None;
     workspace_dir = "";
+    workspace_mode = Oasis.Config.Dir;
+    worktree_root = "./.oasis-bench-data/worktrees";
     agents = [];
     accounts =
       [

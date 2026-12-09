@@ -197,43 +197,69 @@ let session_watch = fun (state : state) ~request_id ->
           ~data:(Json.obj [ ("agent", Json.string agent); ("session", Json.string sid) ])
     | _ -> ()
 
+(** Runs an agent in a git worktree when this thread has one. The worktree is
+    already an absolute directory chosen by Oasis, so it bypasses the
+    per-agent [allowed_workdirs] check that applies to caller-supplied
+    directories. *)
+let in_worktree = fun (state : state) ~request_id ?workspace ~worktree (agent : Oasis_agent.agent) ->
+  let id = match workspace with Some id -> id | None -> request_id in
+  broadcast_event
+    state
+    ~type_:"workspace"
+    ~request_id
+    ~data:
+      (Json.obj
+        [
+          ("id", Json.string id);
+          ("dir", Json.string worktree);
+          ("worktree", Json.bool true);
+        ]);
+  { agent with Oasis_agent.workdir = worktree }
+
 (** Runs an agent that has no configured [workdir] in the task's own
     workspace directory, and tells the feed / thread where that is. *)
-let in_workspace = fun (state : state) ~request_id ?workspace (agent : Oasis_agent.agent) ->
-  match workspace with
-  | Some id when String.is_empty agent.Oasis_agent.workdir -> (
-      let config = Sync.Atomic.get state.config in
-      match Oasis_workspace.prepare config ~id with
-      | Error _ -> agent
-      | Ok dir ->
-          broadcast_event state ~type_:"workspace" ~request_id ~data:(Json.obj [ ("id", Json.string id); ("dir", Json.string dir) ]);
-          { agent with Oasis_agent.workdir = dir })
-  | _ -> agent
+let in_workspace = fun (state : state) ~request_id ?workspace ?worktree (agent : Oasis_agent.agent) ->
+  match worktree with
+  | Some dir when not (String.is_empty dir) -> in_worktree state ~request_id ?workspace ~worktree:dir agent
+  | _ -> (
+      match workspace with
+      | Some id when String.is_empty agent.Oasis_agent.workdir -> (
+          let config = Sync.Atomic.get state.config in
+          match Oasis_workspace.prepare config ~id with
+          | Error _ -> agent
+          | Ok dir ->
+              broadcast_event state ~type_:"workspace" ~request_id ~data:(Json.obj [ ("id", Json.string id); ("dir", Json.string dir) ]);
+              { agent with Oasis_agent.workdir = dir })
+      | _ -> agent)
 
 (** Puts [requested] on the agent and remembers it for this conversation.
     Falls back to the task workspace when no directory was asked for. *)
-let place_agent = fun (state : state) ~request_id ?workspace ?requested (agent : Oasis_agent.agent) ->
-  match requested with
-  | None -> Ok (in_workspace state ~request_id ?workspace agent)
-  | Some raw -> (
-      match Oasis_agent.use_workdir agent raw with
-      | Error e -> Error e
-      | Ok agent ->
-          let id = match workspace with Some id -> id | None -> request_id in
-          broadcast_event
-            state
-            ~type_:"workspace"
-            ~request_id
-            ~data:
-              (Json.obj
-                [
-                  ("id", Json.string id);
-                  ("dir", Json.string agent.Oasis_agent.workdir);
-                  ("explicit", Json.bool true);
-                ]);
-          Ok agent)
+let place_agent = fun (state : state) ~request_id ?workspace ?requested ?worktree (agent : Oasis_agent.agent) ->
+  match worktree with
+  | Some dir when not (String.is_empty dir) ->
+      Ok (in_workspace state ~request_id ?workspace ~worktree:dir agent)
+  | _ -> (
+      match requested with
+      | None -> Ok (in_workspace state ~request_id ?workspace agent)
+      | Some raw -> (
+          match Oasis_agent.use_workdir agent raw with
+          | Error e -> Error e
+          | Ok agent ->
+              let id = match workspace with Some id -> id | None -> request_id in
+              broadcast_event
+                state
+                ~type_:"workspace"
+                ~request_id
+                ~data:
+                  (Json.obj
+                    [
+                      ("id", Json.string id);
+                      ("dir", Json.string agent.Oasis_agent.workdir);
+                      ("explicit", Json.bool true);
+                    ]);
+              Ok agent))
 
-let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?resume (state : state) (ctx : Trail.ctx) (body : Json.t) ~(category : string) ~(stream_requested : bool) ~(request_id : string) ->
+let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?worktree ?resume (state : state) (ctx : Trail.ctx) (body : Json.t) ~(category : string) ~(stream_requested : bool) ~(request_id : string) ->
   audit_log state ~path:"/agent-path-enter" ~category ~goal:"-" ~stream_:stream_requested ~request_id ();
   let config = Sync.Atomic.get state.config in
   let model =
@@ -267,7 +293,7 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?workspace ?workdir ?resume 
       | Some a -> (a, Oasis_feed.last_user_text body)
       | None -> (agent, prompt0)
     in
-    match place_agent state ~request_id ?workspace ?requested:workdir agent with
+    match place_agent state ~request_id ?workspace ?requested:workdir ?worktree agent with
     | Error e -> Error e
     | Ok agent -> Ok (agent, prompt)
   in

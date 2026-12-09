@@ -554,7 +554,7 @@ let grok_idle_s = 600
 (** Two minutes. Any stdout or stderr byte resets the clock, so a long tool
     run that keeps printing is left alone. A process that stays completely
     quiet is not working. *)
-let silence_s = 120
+let silence_s = 600
 
 let idle_s_of = fun (a : agent) ->
   match command_name a with

@@ -28,6 +28,24 @@ type route = {
   accounts: string list;
 }
 
+type workspace_mode =
+  | Dir
+  | Worktree
+  | Auto
+
+let workspace_mode_of_string = fun s ->
+  match String.lowercase_ascii (String.trim s) with
+  | "dir" -> Some Dir
+  | "worktree" -> Some Worktree
+  | "auto" -> Some Auto
+  | _ -> None
+
+let workspace_mode_to_string = fun mode ->
+  match mode with
+  | Dir -> "dir"
+  | Worktree -> "worktree"
+  | Auto -> "auto"
+
 type policy = {
   goal: string;
   routes: route list;
@@ -64,6 +82,8 @@ type t = {
   server_port: int;
   data_dir: string;
   workspace_dir: string;  (** per-task agent workdirs; "" = <data_dir>/workspaces *)
+  workspace_mode: workspace_mode;  (** dir | worktree | auto; default dir *)
+  worktree_root: string;  (** parent directory for per-thread git worktrees *)
   auth_token_env: string option;
   accounts: account list;
   agents: Oasis_agent.agent list;
@@ -325,6 +345,26 @@ let load = fun path ->
               let auth_token_env =
                 field server_fields "auth_token_env" |> Option.and_then ~fn:Toml.get_string
               in
+              let workspace_fields =
+                field fields "workspace" |> Option.and_then ~fn:Toml.get_table
+                |> Option.unwrap_or ~default:[]
+              in
+              let workspace_mode_raw =
+                field workspace_fields "mode" |> Option.and_then ~fn:Toml.get_string
+                |> Option.unwrap_or ~default:"dir"
+              in
+              let workspace_mode = workspace_mode_of_string workspace_mode_raw in
+              let workspace_error =
+                match workspace_mode with
+                | Some _ -> None
+                | None -> Some ("workspace.mode must be dir, worktree, or auto: " ^ workspace_mode_raw)
+              in
+              let workspace_mode = workspace_mode |> Option.unwrap_or ~default:Dir in
+              let worktree_root =
+                field workspace_fields "worktree_root" |> Option.and_then ~fn:Toml.get_string
+                |> Option.map ~fn:expand
+                |> Option.unwrap_or ~default:(home () ^ "/worktrees")
+              in
               let account_parses =
                 field fields "accounts" |> Option.and_then ~fn:Toml.get_array
                 |> Option.unwrap_or ~default:[]
@@ -420,9 +460,25 @@ let load = fun path ->
                     |> Option.unwrap_or ~default:10;
                 }
               in
-              let errors = account_errors @ kb_errors @ route_errors @ agent_errors in
+              let errors =
+                account_errors @ kb_errors @ route_errors @ agent_errors
+                @ (match workspace_error with Some e -> [ e ] | None -> [])
+              in
               if List.is_empty errors then
-                Ok { server_host; server_port; data_dir; workspace_dir; auth_token_env; accounts; agents; kb; policy }
+                Ok
+                  {
+                    server_host;
+                    server_port;
+                    data_dir;
+                    workspace_dir;
+                    workspace_mode;
+                    worktree_root;
+                    auth_token_env;
+                    accounts;
+                    agents;
+                    kb;
+                    policy;
+                  }
               else
                 Error ("config errors: " ^ String.concat "; " errors)
         )

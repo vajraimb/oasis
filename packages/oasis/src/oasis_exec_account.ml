@@ -286,6 +286,79 @@ let with_history = fun (body : Json.t) (th : Oasis_thread.thread) ->
         Json.obj (List.map fields ~fn:(fun (k, v) -> if String.equal k "messages" then (k, Json.array merged) else (k, v)))
     | j -> j
 
+let clean_path = fun s ->
+  let s = String.trim s in
+  if String.is_empty s then None else Some s
+
+let same_path = fun a b ->
+  let norm p = Oasis_agent.absolute (Oasis_agent.expand_user p) in
+  String.equal (norm a) (norm b)
+
+(** The repository named by this request, or the one already recorded on the
+    thread. Old threads have neither and keep their existing workspace. *)
+let source_repo_of = fun (ctx : Trail.ctx) (prior : Oasis_thread.thread option) ->
+  match get_header ctx "x-oasis-source-repo" |> Option.and_then ~fn:clean_path with
+  | Some repo -> Some repo
+  | None -> (
+      match prior with
+      | Some th when not (String.is_empty th.Oasis_thread.source_repo) -> Some th.Oasis_thread.source_repo
+      | _ -> None)
+
+(** Creates the thread's worktree once, or returns the one already recorded.
+    [Dir] keeps the old behaviour; [Worktree] refuses to fall back silently;
+    [Auto] only acts when a repository was supplied. *)
+let resolve_worktree = fun (state : state) ~thread_id ~source_repo ->
+  let config = Sync.Atomic.get state.config in
+  let existing = Oasis_thread.get state.threads thread_id in
+  match existing with
+  | Some th when not (String.is_empty th.Oasis_thread.worktree_path) ->
+      if Oasis_agent.is_dir th.Oasis_thread.worktree_path then
+        Ok (Some (th.Oasis_thread.source_repo, th.Oasis_thread.worktree_path, th.Oasis_thread.branch, th.Oasis_thread.base_ref))
+      else Error ("worktree 不存在：" ^ th.Oasis_thread.worktree_path)
+  | _ -> (
+      match source_repo with
+      | None -> (
+          match config.Oasis_config.workspace_mode with
+          | Oasis_config.Worktree ->
+              Error "workspace.mode = worktree 需要 X-Oasis-Source-Repo 指向一个 git 仓库"
+          | _ -> Ok None)
+      | Some repo -> (
+          match config.Oasis_config.workspace_mode with
+          | Oasis_config.Dir -> Ok None
+          | Oasis_config.Auto when not (Oasis_git.is_repo repo) -> Ok None
+          | Oasis_config.Worktree | Oasis_config.Auto ->
+              let mismatch =
+                match existing with
+                | Some th when not (String.is_empty th.Oasis_thread.source_repo) ->
+                    not (same_path repo th.Oasis_thread.source_repo)
+                | _ -> false
+              in
+              if mismatch then
+                Error
+                  ("这个对话已经绑定到 "
+                  ^ (match existing with Some th -> th.Oasis_thread.source_repo | None -> repo)
+                  ^ "，不能再换成 " ^ repo)
+              else
+                match
+                  Oasis_git.create_worktree
+                    ~worktree_root:config.Oasis_config.worktree_root
+                    ~source_repo:repo ~thread_id
+                with
+                | Error e -> Error e
+                | Ok info ->
+                    Oasis_thread.set_git state.threads ~id:thread_id
+                      ~source_repo:info.Oasis_git.source_repo
+                      ~worktree_path:info.Oasis_git.worktree_path
+                      ~branch:info.Oasis_git.branch
+                      ~base_ref:info.Oasis_git.base_ref;
+                    Oasis_thread.save state.threads ~path:(threads_file state);
+                    Ok
+                      (Some
+                         ( info.Oasis_git.source_repo,
+                           info.Oasis_git.worktree_path,
+                           info.Oasis_git.branch,
+                           info.Oasis_git.base_ref ))))
+
 let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
   let config = Sync.Atomic.get state.config in
   let raw_body = parse_json_body ctx in
@@ -299,6 +372,7 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
     |> Option.and_then ~fn:(fun th -> if List.is_empty th.Oasis_thread.turns then None else Some th)
   in
   let last_turn = Option.and_then prior ~fn:Oasis_thread.last_turn in
+  let source_repo = source_repo_of ctx prior in
   let body = match prior with Some th -> with_history raw_body th | None -> raw_body in
   let ctx = Trail.put_resp_header ctx ~name:"X-Oasis-Thread" ~value:thread_id in
   let stream_requested =
@@ -439,10 +513,24 @@ let handle_chat = fun (state : state) (ctx : Trail.ctx) ->
     && not (List.is_empty config.Oasis_config.agents)
   in
   if use_agent then
-    handle_chat_agent ?pinned:pinned_agent ?resume:resume_sid
-      ?prefer:(if String.equal last_mode "agent" && not (String.is_empty last_executor) then Some last_executor else None)
-      ?thread:prior ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id) ?workdir:requested_workdir
-      state ctx body ~category ~stream_requested ~request_id
+    match resolve_worktree state ~thread_id ~source_repo with
+    | Error e ->
+        emit_task_done ~error:e state ~request_id ~chosen:None ~attempts:0 ~ok:false;
+        Trail.json
+          ~status:Net.Http.Status.BadRequest
+          ctx
+          (Json.obj [ ("error", Json.string e); ("thread", Json.string thread_id) ])
+    | Ok worktree ->
+        let worktree_path =
+          match worktree with
+          | Some (_, path, _, _) -> Some path
+          | None -> None
+        in
+        handle_chat_agent ?pinned:pinned_agent ?resume:resume_sid
+          ?prefer:(if String.equal last_mode "agent" && not (String.is_empty last_executor) then Some last_executor else None)
+          ?thread:prior ?workspace:(Oasis_thread.workspace_for prior ~id:thread_id) ?workdir:requested_workdir
+          ?worktree:worktree_path
+          state ctx body ~category ~stream_requested ~request_id
   else
   let decision =
     Oasis_router.route_scored
