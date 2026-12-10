@@ -129,56 +129,69 @@ let handle_activity_session = fun (state : state) (ctx : Trail.ctx) ->
   let home = discover_home state in
   match (query_param ctx "agent", query_param ctx "id") with
   | (Some agent, Some id) -> (
-      match Oasis_activity.observe ~home ~agent ~session_id:id with
-      | None ->
-          Trail.json
-            ~status:Net.Http.Status.NotFound
-            ctx
-            (Json.obj [ ("error", Json.string "没有这段会话") ])
-      | Some o ->
-          let total = String.length o.Oasis_activity.text in
-          let limit =
-            match int_query ctx "limit" with
-            | Some n when n > 0 -> min n (256 * 1024)
-            | _ -> 64 * 1024
-          in
-          let offset =
-            match int_query ctx "offset" with
-            | Some n when n >= 0 -> min n total
-            | _ -> max 0 (total - limit)
-          in
-          let offset = Oasis_activity.utf8_start o.Oasis_activity.text offset in
-          let stop =
-            Oasis_activity.utf8_end o.Oasis_activity.text
-              (min total (offset + limit))
-          in
-          let len = stop - offset in
-          let text = String.sub o.Oasis_activity.text ~offset ~len in
-          let has_more_before = offset > 0 in
-          let has_more_after = offset + len < total in
-          Trail.json ctx
-            (Json.obj
-              [
-                ("agent", Json.string o.Oasis_activity.agent);
-                ("project", Json.string o.Oasis_activity.project);
-                ("session_id", Json.string o.Oasis_activity.session_id);
-                ("running", Json.bool o.Oasis_activity.running);
-                ("text", Json.string text);
-                ("offset", Json.int offset);
-                ("total", Json.int total);
-                ("has_more_before", Json.bool has_more_before);
-                ("has_more_after", Json.bool has_more_after);
-                ( "truncated",
-                  Json.bool (o.Oasis_activity.truncated || has_more_before || has_more_after) );
-                ("source_truncated", Json.bool o.Oasis_activity.truncated);
-                (
-                  "resume_command",
-                  Json.string
-                    (Oasis_activity.resume_command_of ~agent:o.Oasis_activity.agent
-                       ~project:o.Oasis_activity.project
-                       ~session_id:o.Oasis_activity.session_id)
-                );
-              ])
+      try
+        match Oasis_activity.observe ~home ~agent ~session_id:id with
+        | None ->
+            Trail.json
+              ~status:Net.Http.Status.NotFound
+              ctx
+              (Json.obj [ ("error", Json.string "没有这段会话") ])
+        | Some o ->
+            let full_text = Oasis_activity.utf8_clean o.Oasis_activity.text in
+            let total = String.length full_text in
+            let limit =
+              match int_query ctx "limit" with
+              | Some n when n > 0 -> min n (256 * 1024)
+              | _ -> 64 * 1024
+            in
+            let offset =
+              match int_query ctx "offset" with
+              | Some n when n >= 0 -> min n total
+              | _ -> max 0 (total - limit)
+            in
+            let offset = Oasis_activity.utf8_start full_text offset in
+            let stop =
+              Oasis_activity.utf8_end full_text (min total (offset + limit))
+            in
+            let len = stop - offset in
+            let text = String.sub full_text ~offset ~len in
+            let has_more_before = offset > 0 in
+            let has_more_after = offset + len < total in
+            Trail.json ctx
+              (Json.obj
+                [
+                  ("agent", Json.string (Oasis_activity.utf8_clean o.Oasis_activity.agent));
+                  ("project", Json.string (Oasis_activity.utf8_clean o.Oasis_activity.project));
+                  ("session_id", Json.string (Oasis_activity.utf8_clean o.Oasis_activity.session_id));
+                  ("running", Json.bool o.Oasis_activity.running);
+                  ("text", Json.string text);
+                  ("offset", Json.int offset);
+                  ("total", Json.int total);
+                  ("has_more_before", Json.bool has_more_before);
+                  ("has_more_after", Json.bool has_more_after);
+                  ( "truncated",
+                    Json.bool
+                      (o.Oasis_activity.truncated || has_more_before || has_more_after) );
+                  ("source_truncated", Json.bool o.Oasis_activity.truncated);
+                  (
+                    "resume_command",
+                    Json.string
+                      (Oasis_activity.utf8_clean
+                         (Oasis_activity.resume_command_of ~agent:o.Oasis_activity.agent
+                            ~project:o.Oasis_activity.project
+                            ~session_id:o.Oasis_activity.session_id))
+                  );
+                ])
+      with exn ->
+        eprintln ("[oasis] activity session failed: " ^ Exception.to_string exn);
+        Trail.json
+          ~status:Net.Http.Status.InternalServerError
+          ctx
+          (Json.obj
+            [
+              ("error", Json.string "读取会话失败");
+              ("detail", Json.string (Exception.to_string exn));
+            ])
     )
   | _ ->
       Trail.json
@@ -205,13 +218,28 @@ let handle_activity_search = fun (state : state) (ctx : Trail.ctx) ->
       | Some n when n > 0 && n <= 50 -> n
       | _ -> 20
     in
-    let hits = Oasis_activity.search ~home ~query ~limit in
+    let result = Oasis_activity.search_full ~home ~query ~limit in
+    let skipped = ref result.Oasis_activity.skipped in
+    let matches =
+      List.filter_map result.Oasis_activity.hits ~fn:(fun h ->
+        try Some (Oasis_activity.hit_json h) with
+        | exn ->
+            skipped := !skipped + 1;
+            eprintln
+              ("[oasis] activity hit skipped " ^ h.Oasis_activity.agent ^ "/"
+             ^ h.Oasis_activity.session_id ^ ": " ^ Exception.to_string exn);
+            None)
+    in
     Trail.json ctx
       (Json.obj
         [
           ("query", Json.string query);
-          ("count", Json.int (List.length hits));
-          ("matches", Json.array (List.map hits ~fn:Oasis_activity.hit_json));
+          ("count", Json.int (List.length matches));
+          ("skipped", Json.int !skipped);
+          ("scanned", Json.int result.Oasis_activity.scanned);
+          ("truncated", Json.bool result.Oasis_activity.truncated);
+          ("partial", Json.bool (!skipped > 0 || result.Oasis_activity.truncated));
+          ("matches", Json.array matches);
         ])
 
 let mcp_tool_models = fun (state : state) ->

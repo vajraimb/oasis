@@ -778,6 +778,55 @@ let handle_resolve_reviews = fun (state : state) (ctx : Trail.ctx) ->
             ("reviews", match th with Some x -> Oasis_thread.reviews_json x | None -> Json.array []);
           ])
 
+(** GET /api/health: cheap liveness and queue depth for the dashboard, the
+    iOS app and deploy checks. It does not scan session files or call an
+    upstream; all counts come from the in-memory thread table. *)
+let handle_health = fun (state : state) (ctx : Trail.ctx) ->
+  let threads = ConcurrentHashMap.values state.threads in
+  let count_state = fun name ->
+    List.length
+      (List.filter threads ~fn:(fun th ->
+           String.equal (Oasis_thread.state_of th) name))
+  in
+  let sum = fun f ->
+    List.fold_left threads ~init:0 ~fn:(fun n th -> n + f th)
+  in
+  let open_gates = sum (fun th -> List.length (Oasis_thread.open_gates th)) in
+  let open_approvals =
+    sum (fun th -> List.length (Oasis_thread.open_approvals th))
+  in
+  let queued = sum Oasis_thread.queue_len in
+  let worktrees =
+    List.length
+      (List.filter threads ~fn:(fun th ->
+           not (String.is_empty th.Oasis_thread.worktree_path)))
+  in
+  let uptime_s = max 0 ((Oasis_signals.now_ms () - state.started_ms) / 1000) in
+  Trail.json ctx
+    (Json.obj
+      [
+        ("ok", Json.bool true);
+        ("version", Json.string "0.2");
+        ("commit", Json.string state.build_commit);
+        ("started_ms", Json.int state.started_ms);
+        ("uptime_s", Json.int uptime_s);
+        ("threads", Json.int (List.length threads));
+        ("running", Json.int (count_state "running"));
+        ("waiting_input", Json.int (count_state "waiting_input"));
+        ("waiting_approval", Json.int (count_state "waiting_approval"));
+        ("queued", Json.int (count_state "queued"));
+        ("done", Json.int (count_state "done"));
+        ("failed", Json.int (count_state "failed"));
+        ("cancelled", Json.int (count_state "cancelled"));
+        ("interrupted", Json.int (count_state "interrupted"));
+        ("idle", Json.int (count_state "idle"));
+        ("queue", Json.int queued);
+        ("gates", Json.int open_gates);
+        ("approvals", Json.int open_approvals);
+        ("needs", Json.int (open_gates + open_approvals));
+        ("worktrees", Json.int worktrees);
+      ])
+
 (** GET /api/needs: open gates and pending approvals across all threads,
     newest first. This is the dashboard / iOS "Needs You" feed; queued
     messages are reported alongside so the user knows work is waiting too.

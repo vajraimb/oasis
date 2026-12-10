@@ -1369,9 +1369,10 @@ let hit_json = fun (h : hit) ->
 let is_continuation = fun c -> Char.code c land 0xC0 = 0x80
 
 let utf8_start = fun text i ->
+  let len = String.length text in
   let rec go i =
-    if i > 0 && i < String.length text && is_continuation (String.get_unchecked text ~at:i) then
-      go (i - 1)
+    if i <= 0 || i >= len then i
+    else if is_continuation (String.get_unchecked text ~at:i) then go (i - 1)
     else i
   in
   go (max 0 i)
@@ -1379,7 +1380,9 @@ let utf8_start = fun text i ->
 let utf8_end = fun text i ->
   let len = String.length text in
   let rec go i =
-    if i < len && is_continuation (String.get_unchecked text ~at:i) then go (i + 1) else i
+    if i >= len then i
+    else if is_continuation (String.get_unchecked text ~at:i) then go (i + 1)
+    else i
   in
   go (min len i)
 
@@ -1411,59 +1414,89 @@ let find_ci_from = fun text needle ~from ->
   find_sub_from (String.lowercase_ascii text) (String.lowercase_ascii needle)
     ~from
 
+type search_result = {
+  hits: hit list;
+  skipped: int;  (** sessions whose transcript could not be read *)
+  scanned: int;
+  truncated: bool;  (** stopped at the time or result limit *)
+}
+
 (** Search the recent local sessions (the same bounded scan the dashboard
     already uses). Full transcript text, not just [last_excerpt], is searched.
     A session can contribute at most three hits; [match_count] is the total
-    number of occurrences in that transcript. *)
-let search = fun ~home ~query ~limit ->
+    number of occurrences in that transcript.
+
+    One malformed transcript must not take down the dashboard: each session is
+    isolated, and a failure is counted in [skipped] while the rest are still
+    returned. *)
+let search_full = fun ~home ~query ~limit ->
   let query = String.trim query in
   let limit = max 1 (min 50 limit) in
-  if String.is_empty query || String.length query > 200 then []
+  if String.is_empty query || String.length query > 200 then
+    { hits = []; skipped = 0; scanned = 0; truncated = false }
   else
     let deadline = now_s () +. 8.0 in
     let hits = ref [] in
-    let candidates = scan_cached ~home ~limit:60 in
+    let skipped = ref 0 in
+    let scanned = ref 0 in
+    let truncated = ref false in
+    let candidates =
+      try scan_cached ~home ~limit:60 with
+      | exn ->
+          eprintln ("[oasis] activity scan failed: " ^ Exception.to_string exn);
+          []
+    in
     List.for_each candidates ~fn:(fun (s : session_summary) ->
-      if List.length !hits >= limit || now_s () > deadline then ()
-      else
-        match observe ~home ~agent:s.agent ~session_id:s.session_id with
-        | None -> ()
-        | Some o ->
-            let text = o.text in
-            let lower_text = String.lowercase_ascii text in
-            let lower_query = String.lowercase_ascii query in
-            let positions = ref [] in
-            let rec scan from count =
-              if count >= 1000 then ()
-              else
-                match find_sub_from lower_text lower_query ~from with
-                | None -> ()
-                | Some pos ->
-                    positions := pos :: !positions;
-                    scan (pos + max 1 (String.length query)) (count + 1)
-            in
-            scan 0 0;
-            let positions = List.rev !positions in
-            let match_count = List.length positions in
-            if match_count > 0 then
-              let per_session = List.take positions ~len:3 in
-              List.for_each per_session ~fn:(fun pos ->
-                if List.length !hits < limit then
-                  hits :=
-                    {
-                      agent = s.agent;
-                      project = s.project;
-                      session_id = s.session_id;
-                      last_ts = s.last_ts;
-                      running = s.running;
-                      resumable = s.resumable;
-                      snippet = snippet_at text ~pos ~needle_len:(String.length query);
-                      offset = pos;
-                      text_len = String.length text;
-                      match_count;
-                      resume_command =
-                        resume_command_of ~agent:s.agent ~project:s.project
-                          ~session_id:s.session_id;
-                    }
-                    :: !hits));
-    List.rev !hits
+      if List.length !hits >= limit || now_s () > deadline then truncated := true
+      else (
+        scanned := !scanned + 1;
+        try
+          match observe ~home ~agent:s.agent ~session_id:s.session_id with
+          | None -> ()
+          | Some o ->
+              let text = o.text in
+              let lower_text = String.lowercase_ascii text in
+              let lower_query = String.lowercase_ascii query in
+              let positions = ref [] in
+              let rec scan from count =
+                if count >= 1000 then ()
+                else
+                  match find_sub_from lower_text lower_query ~from with
+                  | None -> ()
+                  | Some pos ->
+                      positions := pos :: !positions;
+                      scan (pos + max 1 (String.length query)) (count + 1)
+              in
+              scan 0 0;
+              let positions = List.rev !positions in
+              let match_count = List.length positions in
+              if match_count > 0 then
+                let per_session = List.take positions ~len:3 in
+                List.for_each per_session ~fn:(fun pos ->
+                  if List.length !hits < limit then
+                    hits :=
+                      {
+                        agent = s.agent;
+                        project = s.project;
+                        session_id = s.session_id;
+                        last_ts = s.last_ts;
+                        running = s.running;
+                        resumable = s.resumable;
+                        snippet = snippet_at text ~pos ~needle_len:(String.length query);
+                        offset = pos;
+                        text_len = String.length text;
+                        match_count;
+                        resume_command =
+                          resume_command_of ~agent:s.agent ~project:s.project
+                            ~session_id:s.session_id;
+                      }
+                      :: !hits)
+        with exn ->
+          skipped := !skipped + 1;
+          eprintln
+            ("[oasis] activity search skipped " ^ s.agent ^ "/" ^ s.session_id
+           ^ ": " ^ Exception.to_string exn)));
+    { hits = List.rev !hits; skipped = !skipped; scanned = !scanned; truncated = !truncated }
+
+let search = fun ~home ~query ~limit ->
+  (search_full ~home ~query ~limit).hits

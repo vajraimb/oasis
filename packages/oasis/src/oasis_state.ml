@@ -19,6 +19,8 @@ type Message.t +=
 
 type state = {
   config_path: string option;
+  started_ms: int;  (** process start, for /api/health uptime *)
+  build_commit: string;  (** short git commit of this build, "" if unknown *)
   config: Oasis_config.t Sync.Atomic.t;
   ledger: Oasis_ledger.t;
   decisions: Oasis_router.decision list Agent.t;

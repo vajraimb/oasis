@@ -3254,6 +3254,8 @@ let test_activity_search_and_transcript = fun _ctx ->
        Test.assert_equal ~expected:true ~actual:(String.length o.Activity.text > 8000);
        Test.assert_equal ~expected:false ~actual:o.Activity.truncated;
        Ok ());
+  Test.assert_equal ~expected:3 ~actual:(Activity.utf8_end "abc" 3);
+  Test.assert_equal ~expected:3 ~actual:(Activity.utf8_start "abc" 3);
   let hits = Activity.search ~home:fake ~query:"needle-alpha" ~limit:5 in
   Test.assert_equal ~expected:1 ~actual:(List.length hits);
   (match List.head hits with
@@ -3356,6 +3358,72 @@ let test_gateway_activity_search_and_paging = fun _ctx ->
                                |> Option.map ~fn:(fun t -> String.contains t "api-needle")
                                |> Option.unwrap_or ~default:false);
                     Ok ())))
+
+let test_gateway_activity_short_session_and_health = fun _ctx ->
+  let fake = "./.oasis-test-data/fake-home-api-short" in
+  let lines =
+    "{\"type\":\"user\",\"sessionId\":\"s-short\",\"cwd\":\"/tmp/api-short\",\"message\":{\"role\":\"user\",\"content\":\"short api-needle\"}}\n"
+  in
+  write_fixture (fake ^ "/.claude/projects/demo/s-short.jsonl") lines;
+  let config =
+    mk_config_agents
+      ~accounts:[ mk_account "acc_api" ]
+      ~agents:[ mk_agent ~command:(fix "claude") ~home:fake "claude_code" ]
+      ~kb:[ mk_kb_model "m-x" ]
+      ~routes:[]
+      ~max_fallback:0
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw -> (
+      match gw_get ~port:gw.port ~path:"/api/health" with
+      | Error e -> Error ("health: " ^ e)
+      | Ok (status, body) ->
+          Test.assert_equal ~expected:200 ~actual:status;
+          (match Json.from_string body with
+           | Error _ -> Error "health json"
+           | Ok j ->
+               Test.assert_equal ~expected:true
+                 ~actual:(Steps.bool_field j "ok");
+               Test.assert_equal ~expected:"0.2"
+                 ~actual:(Steps.str j "version" |> Option.unwrap_or ~default:"");
+               Test.assert_equal ~expected:0
+                 ~actual:(Steps.int_field j "threads" |> Option.unwrap_or ~default:(-1));
+               match
+                 gw_get ~port:gw.port
+                   ~path:"/api/activity/session?agent=claude&id=s-short"
+               with
+               | Error e -> Error ("short session: " ^ e)
+               | Ok (status, body) ->
+                   Test.assert_equal ~expected:200 ~actual:status;
+                   (match Json.from_string body with
+                    | Error _ -> Error "short session json"
+                    | Ok j ->
+                        Test.assert_equal ~expected:0
+                          ~actual:(Steps.int_field j "offset" |> Option.unwrap_or ~default:(-1));
+                        Test.assert_equal ~expected:false
+                          ~actual:(Steps.bool_field j "has_more_after");
+                        Test.assert_equal ~expected:true
+                          ~actual:(Steps.str j "text"
+                                   |> Option.map ~fn:(fun t -> String.contains t "api-needle")
+                                   |> Option.unwrap_or ~default:false);
+                        match
+                          gw_get ~port:gw.port
+                            ~path:"/api/activity/search?q=api-needle&limit=5"
+                        with
+                        | Error e -> Error ("short search: " ^ e)
+                        | Ok (status, body) ->
+                            Test.assert_equal ~expected:200 ~actual:status;
+                            (match Json.from_string body with
+                             | Error _ -> Error "short search json"
+                             | Ok j ->
+                                 Test.assert_equal ~expected:1
+                                   ~actual:(Steps.int_field j "count" |> Option.unwrap_or ~default:0);
+                                 Test.assert_equal ~expected:0
+                                   ~actual:(Steps.int_field j "skipped" |> Option.unwrap_or ~default:(-1));
+                                 Test.assert_equal ~expected:false
+                                   ~actual:(Steps.bool_field j "partial");
+                                 Ok ()))))
 
 let test_task_idle_prune = fun _ctx ->
   let t = Oasis.Task.init () in
@@ -7905,6 +7973,7 @@ let tests =
     case "activity: local agents" test_activity_scan_local_agents;
     case "activity: search and full transcript" test_activity_search_and_transcript;
     case "activity: gateway search and paging" test_gateway_activity_search_and_paging;
+    case "activity: short session and health" test_gateway_activity_short_session_and_health;
     case "task: idle prune" test_task_idle_prune;
     case ~size:Test.Large "gateway: inbox MCP roundtrip" test_gateway_inbox_mcp;
     case ~size:Test.Large "gateway: MCP approval allows and denies" test_gateway_approval_mcp;

@@ -96,6 +96,35 @@ let banner = fun (config : Oasis.Config.t) ~config_path (pool : Oasis_net.Atacam
   println ("  agent 工作目录   : " ^ Oasis.Workspace.root config);
   println "======================================================"
 
+(** A restart can race the old process's listener close: launchd starts the
+    new instance while the old one is still shutting down. Wait briefly for
+    the port instead of failing immediately and being restarted again. *)
+let listener_pids = fun port ->
+  let args = [| "-nP"; "-tiTCP:" ^ Int.to_string port; "-sTCP:LISTEN" |] in
+  match Oasis.Activity.capture ~program:"/usr/sbin/lsof" ~args with
+  | Some out -> String.trim out
+  | None -> ""
+
+let wait_for_port_free = fun ~port ~timeout_s ->
+  let deadline = Oasis.Signals.now_ms () + (timeout_s * 1000) in
+  let owner = listener_pids port in
+  if String.is_empty owner then Ok ()
+  else (
+    eprintln
+      ("[oasis] port " ^ Int.to_string port ^ " is held by pid " ^ owner
+     ^ "; waiting for the old instance to exit");
+    let rec loop () =
+      if String.is_empty (listener_pids port) then Ok ()
+      else if Oasis.Signals.now_ms () > deadline then
+        Error
+          ("port " ^ Int.to_string port ^ " is still held by pid "
+         ^ listener_pids port)
+      else (
+        Oasis.Proc.pause_ms 200;
+        loop ())
+    in
+    loop ())
+
 let rec keep_alive = fun () ->
   sleep (Time.Duration.from_secs 60);
   keep_alive ()
@@ -758,19 +787,30 @@ let main ~args =
         eprintln ("Oasis 配置加载失败: " ^ e);
         Error (Failure e)
     | Ok config -> (
-        match
-          Oasis.Gateway.start
-            ~config_path:(Some config_path)
-            ~config
-            ~port:config.Oasis.Config.server_port
-            ()
-        with
+        let port = config.Oasis.Config.server_port in
+        let ready =
+          if port <= 0 then Ok ()
+          else wait_for_port_free ~port ~timeout_s:20
+        in
+        match ready with
         | Error e ->
             eprintln ("Oasis 启动失败: " ^ e);
             Error (Failure e)
-        | Ok pool ->
-            banner config ~config_path pool;
-            keep_alive ()
+        | Ok () -> (
+            match
+              Oasis.Gateway.start
+                ~config_path:(Some config_path)
+                ~config
+                ~port
+                ()
+            with
+            | Error e ->
+                eprintln ("Oasis 启动失败: " ^ e);
+                Error (Failure e)
+            | Ok pool ->
+                banner config ~config_path pool;
+                keep_alive ()
+          )
       )
 
 let () = Runtime.run ~main ~args:Env.args ()
