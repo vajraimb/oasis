@@ -20,6 +20,7 @@ host = "127.0.0.1"
 port = 9899
 # data_dir = "~/.oasis/data"            # 默认；agent 工作目录默认在 ~/.oasis/workspaces
 # auth_token_env = "OASIS_AUTH_TOKEN"   # 设置后所有 API 需 Bearer；非回环 host 必须设置
+# allowed_origins = ["https://mac.example.ts.net:8443"]   # 未设 token 时额外放行的浏览器 Origin（整串精确匹配）
 
 [[models]]
 name = "deepseek-chat"
@@ -556,6 +557,7 @@ let run_self_test = fun () ->
                 server_port = 0;
                 data_dir = "./.oasis-selftest-data";
                 auth_token_env = None;
+                allowed_origins = [];
                 notify = Oasis.Config.default_notify;
                 approval = Oasis.Config.default_approval;
                 workspace_dir = "";

@@ -123,6 +123,8 @@ type t = {
   worktree_root: string;  (** parent directory for per-thread git worktrees *)
   run_repo_hooks: bool;  (** run oasis.yaml setup/archive automatically; default false *)
   auth_token_env: string option;
+  allowed_origins: string list;
+      (** browser origins, besides loopback, accepted on the token-less path *)
   notify: notify;
   approval: approval;
   accounts: account list;
@@ -156,6 +158,19 @@ let is_loopback_host = fun host ->
   || String.starts_with ~prefix:"127." host
   || String.equal host "::1"
   || String.starts_with ~prefix:"::ffff:127." host
+
+(** A serialized browser origin: [scheme://host[:port]] and nothing after it. *)
+let is_origin = fun s ->
+  let authority =
+    if String.starts_with ~prefix:"https://" s then Some (String.sub s ~offset:8 ~len:(String.length s - 8))
+    else if String.starts_with ~prefix:"http://" s then Some (String.sub s ~offset:7 ~len:(String.length s - 7))
+    else None
+  in
+  match authority with
+  | None -> false
+  | Some a ->
+      if String.is_empty a then false
+      else not (List.any [ "/"; "?"; "#"; "@"; "*"; " " ] ~fn:(fun c -> String.contains a c))
 
 (* ---------- TOML parsing ---------- *)
 
@@ -389,6 +404,32 @@ let load = fun path ->
               let auth_token_env =
                 field server_fields "auth_token_env" |> Option.and_then ~fn:Toml.get_string
               in
+              let allowed_origins_raw =
+                match field server_fields "allowed_origins" with
+                | None -> Some []
+                | Some v -> (
+                    match Toml.get_array v with
+                    | None -> None
+                    | Some items ->
+                        let strings = List.filter_map items ~fn:Toml.get_string in
+                        if List.length strings = List.length items then Some strings else None
+                  )
+              in
+              (* browsers send scheme and host in lower case *)
+              let allowed_origins =
+                allowed_origins_raw |> Option.unwrap_or ~default:[]
+                |> List.map ~fn:(fun o -> String.lowercase_ascii (String.trim o))
+              in
+              let origin_errors =
+                match allowed_origins_raw with
+                | None -> [ "server.allowed_origins must be a list of strings" ]
+                | Some _ ->
+                    List.filter_map allowed_origins ~fn:(fun o ->
+                      if is_origin o then None
+                      else
+                        Some
+                          ("server.allowed_origins entries must be scheme://host[:port] with no path: " ^ o))
+              in
               let workspace_fields =
                 field fields "workspace" |> Option.and_then ~fn:Toml.get_table
                 |> Option.unwrap_or ~default:[]
@@ -599,7 +640,7 @@ let load = fun path ->
               in
               let errors =
                 account_errors @ kb_errors @ route_errors @ agent_errors
-                @ notify_errors @ approval_errors
+                @ notify_errors @ approval_errors @ origin_errors
                 @ (match workspace_error with Some e -> [ e ] | None -> [])
               in
               if List.is_empty errors then
@@ -613,6 +654,7 @@ let load = fun path ->
                     worktree_root;
                     run_repo_hooks;
                     auth_token_env;
+                    allowed_origins;
                     notify;
                     approval;
                     accounts;

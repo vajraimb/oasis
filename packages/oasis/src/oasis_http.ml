@@ -50,7 +50,12 @@ let request_host = fun ctx ->
 let token_required = fun ctx ->
   header_nonempty ctx "cf-connecting-ip" || not (Oasis_config.is_loopback_host (request_host ctx))
 
-let origin_is_local = fun ctx ->
+(** A browser [Origin] the token-less path accepts: none, a loopback host,
+    or one listed in [server.allowed_origins]. A listed origin has to match
+    the header in full (scheme, host and port), so a private reverse proxy in
+    front of the loopback port can serve the dashboard without opening the
+    gateway to every other page. *)
+let origin_allowed = fun (cfg : Oasis_config.t) ctx ->
   match get_header ctx "origin" with
   | None -> true
   | Some origin ->
@@ -59,14 +64,16 @@ let origin_is_local = fun ctx ->
         | [ _; rest ] -> rest
         | _ -> origin
       in
-      Oasis_config.is_loopback_host (host_of_authority authority)
+      if Oasis_config.is_loopback_host (host_of_authority authority) then true
+      else List.any cfg.allowed_origins ~fn:(String.equal (String.trim origin))
 
 (** With a token configured, a public or tunneled request needs
     [Authorization: Bearer] ([?token=] for the WebSocket, which browsers can't
     send headers on). A page opened on this machine does not. Without a token,
     or for that local page, only loopback peers get through, and a browser
-    [Origin] must name a loopback host so other web pages (or DNS rebinding)
-    can't drive the agents via the permissive CORS headers. *)
+    [Origin] must name a loopback host or be listed in
+    [server.allowed_origins], so other web pages (or DNS rebinding) can't
+    drive the agents via the permissive CORS headers. *)
 let use_auth = fun (state : state) (ctx : Trail.ctx) ->
   let path = Net.Uri.path (Net.Http.Request.uri ctx.req) in
   let deny status reason =
@@ -75,7 +82,7 @@ let use_auth = fun (state : state) (ctx : Trail.ctx) ->
   let allow_local () =
     if not (Oasis_config.is_loopback_host (Net.Addr.ip ctx.peer)) then
       deny Net.Http.Status.Forbidden "non-loopback peer and no server.auth_token_env configured"
-    else if origin_is_local ctx then ctx
+    else if origin_allowed (Sync.Atomic.get state.config) ctx then ctx
     else
       let origin = match get_header ctx "origin" with Some o -> o | None -> "" in
       deny Net.Http.Status.Forbidden ("cross-origin request from " ^ origin)
