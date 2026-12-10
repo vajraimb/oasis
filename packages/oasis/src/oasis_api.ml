@@ -780,42 +780,141 @@ let handle_resolve_reviews = fun (state : state) (ctx : Trail.ctx) ->
 
 (** GET /api/needs: open gates and pending approvals across all threads,
     newest first. This is the dashboard / iOS "Needs You" feed; queued
-    messages are reported alongside so the user knows work is waiting too. *)
+    messages are reported alongside so the user knows work is waiting too.
+
+    iOS polls this without any app-side schema work: every item carries both
+    the nested [gate]/[approval] objects and flat [kind]/[id]/[agent]/
+    [question]/[options]/[tool]/[summary]/[expires_ms] fields. [limit] and
+    [thread] narrow the feed, and [If-None-Match] returns 304 when nothing
+    changed, so a once-every-few-seconds poll stays cheap. *)
 let handle_needs = fun (state : state) (ctx : Trail.ctx) ->
-  let items =
+  let limit =
+    query_param ctx "limit" |> Option.and_then ~fn:Int.from_string_opt
+    |> Option.unwrap_or ~default:50 |> max 1 |> min 200
+  in
+  let thread_filter = query_param ctx "thread" in
+  let all =
     ConcurrentHashMap.values state.threads
     |> List.filter ~fn:(fun th ->
-           Oasis_thread.has_open_gate th || Oasis_thread.has_open_approval th)
+           (Oasis_thread.has_open_gate th || Oasis_thread.has_open_approval th)
+           &&
+           match thread_filter with
+           | Some id -> String.equal th.Oasis_thread.id id
+           | None -> true)
     |> List.sort ~compare:(fun a b ->
            Int.compare b.Oasis_thread.updated_ms a.Oasis_thread.updated_ms)
-    |> List.map ~fn:(fun th ->
-           let gate =
-             match Oasis_thread.open_gates th with
-             | g :: _ -> Oasis_thread.gate_json g
-             | [] -> Json.null
-           in
-           let approval =
-             match Oasis_thread.pending_approval th with
-             | Some a -> Oasis_thread.approval_json a
-             | None -> Json.null
-           in
-           Json.obj
-             [
-               ("thread", Json.string th.Oasis_thread.id);
-               ("title", Json.string th.Oasis_thread.title);
-               ("state", Json.string (Oasis_thread.state_of th));
-               ("updated_ms", Json.int th.Oasis_thread.updated_ms);
-               ("gate", gate);
-               ("approval", approval);
-               ("queued", Json.int (Oasis_thread.queue_len th));
-             ])
   in
-  Trail.json ctx
-    (Json.obj
-      [
-        ("count", Json.int (List.length items));
-        ("items", Json.array items);
-      ])
+  let latest =
+    List.fold_left all ~init:0 ~fn:(fun acc th ->
+        max acc th.Oasis_thread.updated_ms)
+  in
+  let etag =
+    "\"needs-" ^ Int.to_string (List.length all) ^ "-" ^ Int.to_string latest ^ "\""
+  in
+  let not_modified =
+    match Net.Http.Request.get_header ctx.req "if-none-match" with
+    | Some tag -> String.equal (String.trim tag) etag
+    | None -> false
+  in
+  if not_modified then
+    Trail.send_resp ctx
+      (Net.Http.Response.create (Net.Http.Status.from_int 304)
+      |> fun r -> Net.Http.Response.with_header r "ETag" etag
+      |> fun r -> Net.Http.Response.with_header r "Cache-Control" "no-cache")
+  else
+    let items =
+      List.take all ~len:limit
+      |> List.map ~fn:(fun th ->
+             let gate_opt =
+               match Oasis_thread.open_gates th with
+               | g :: _ -> Some g
+               | [] -> None
+             in
+             let approval_opt = Oasis_thread.pending_approval th in
+             let gate_id =
+               match gate_opt with Some g -> g.Oasis_thread.gate_id | None -> ""
+             in
+             let approval_id =
+               match approval_opt with
+               | Some a -> a.Oasis_thread.approval_id
+               | None -> ""
+             in
+             let kind =
+               match approval_opt, gate_opt with
+               | Some _, _ -> "approval"
+               | None, Some _ -> "gate"
+               | None, None -> ""
+             in
+             let agent =
+               match approval_opt, gate_opt with
+               | Some a, _ -> a.Oasis_thread.agent
+               | None, Some g -> g.Oasis_thread.asked_by
+               | None, None -> ""
+             in
+             let question =
+               match gate_opt with Some g -> g.Oasis_thread.question | None -> ""
+             in
+             let options =
+               match gate_opt with
+               | Some g -> Json.array (List.map g.Oasis_thread.options ~fn:Json.string)
+               | None -> Json.array []
+             in
+             let tool =
+               match approval_opt with Some a -> a.Oasis_thread.tool | None -> ""
+             in
+             let summary =
+               match approval_opt with Some a -> a.Oasis_thread.summary | None -> ""
+             in
+             let expires_ms =
+               match approval_opt with Some a -> a.Oasis_thread.expires_ms | None -> 0
+             in
+             let created_ms =
+               match approval_opt, gate_opt with
+               | Some a, _ -> a.Oasis_thread.created_ms
+               | None, Some g -> g.Oasis_thread.created_ms
+               | None, None -> th.Oasis_thread.updated_ms
+             in
+             let gate =
+               match gate_opt with
+               | Some g -> Oasis_thread.gate_json g
+               | None -> Json.null
+             in
+             let approval =
+               match approval_opt with
+               | Some a -> Oasis_thread.approval_json a
+               | None -> Json.null
+             in
+             Json.obj
+               [
+                 ("thread", Json.string th.Oasis_thread.id);
+                 ("title", Json.string th.Oasis_thread.title);
+                 ("state", Json.string (Oasis_thread.state_of th));
+                 ("updated_ms", Json.int th.Oasis_thread.updated_ms);
+                 ("queued", Json.int (Oasis_thread.queue_len th));
+                 ("gate", gate);
+                 ("approval", approval);
+                 ("kind", Json.string kind);
+                 ("id", Json.string (if String.is_empty approval_id then gate_id else approval_id));
+                 ("gate_id", Json.string gate_id);
+                 ("approval_id", Json.string approval_id);
+                 ("agent", Json.string agent);
+                 ("question", Json.string question);
+                 ("options", options);
+                 ("tool", Json.string tool);
+                 ("summary", Json.string summary);
+                 ("expires_ms", Json.int expires_ms);
+                 ("created_ms", Json.int created_ms);
+               ])
+    in
+    Trail.put_resp_header ctx ~name:"ETag" ~value:etag
+    |> fun ctx -> Trail.put_resp_header ctx ~name:"Cache-Control" ~value:"no-cache"
+    |> fun ctx ->
+    Trail.json ctx
+      (Json.obj
+        [
+          ("count", Json.int (List.length all));
+          ("items", Json.array items);
+        ])
 
 (** GET /api/notify: configured channels and the last delivery result.
     URLs and tokens are deliberately not echoed. *)

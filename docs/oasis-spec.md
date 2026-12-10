@@ -399,7 +399,10 @@ zcode / dsh / grok 断连都不算配额。
 - **`oasis_ask_user`**：MCP 工具新增可选 `thread` / `request_id` / `options`。有活动对话时写一条 gate
   （`asked_by` 为提问 agent），广播 `needs_input`；没有对话时退回普通 inbox 消息并明确说明不能续接。
   gate 落盘，重启后仍在。
-- `GET /api/needs`：所有 open gate 和 open approval，供控制台和 iOS 的「需要你」；`POST /api/gate/answer {thread, gate, answer}`：
+- `GET /api/needs?limit=&thread=`：所有 open gate 和 open approval，供控制台和 iOS 的「需要你」。每项同时带
+  嵌套的 `gate`/`approval` 和扁平字段 `kind`、`id`、`gate_id`、`approval_id`、`agent`、`question`、`options`、
+  `tool`、`summary`、`expires_ms`、`created_ms`；`limit` 默认 50、上限 200。请求带 `If-None-Match` 时，
+  内容未变化返回 `304` 和同一个 `ETag`，iOS 可以低成本轮询。`POST /api/gate/answer {thread, gate, answer}`：
   回答写入 gate；当前轮还在跑时把回答送进提问 agent 的 inbox，并在轮次结束后自动续接；没有轮次在跑时
   立即用同一 thread、同一 worktree、同一 CLI 会话开下一轮（没有会话就带 transcript）。返回 `202`。
   `POST /api/gate/cancel {thread, gate}` 忽略问题。

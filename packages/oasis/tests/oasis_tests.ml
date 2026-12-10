@@ -5818,6 +5818,22 @@ let test_gateway_durable_gate_resumes_agent = fun _ctx ->
                                 ~actual:(String.starts_with ~prefix:"gt-" gate_id);
                               Test.assert_equal ~expected:"which file?"
                                 ~actual:(json_str gate "question");
+                              Test.assert_equal ~expected:"gate"
+                                ~actual:(json_str item "kind");
+                              Test.assert_equal ~expected:gate_id
+                                ~actual:(json_str item "id");
+                              Test.assert_equal ~expected:gate_id
+                                ~actual:(json_str item "gate_id");
+                              Test.assert_equal ~expected:"which file?"
+                                ~actual:(json_str item "question");
+                              Test.assert_equal ~expected:"agent_r"
+                                ~actual:(json_str item "agent");
+                              Test.assert_equal ~expected:2
+                                ~actual:
+                                  (Json.get_field "options" item
+                                  |> Option.and_then ~fn:Json.get_array
+                                  |> Option.map ~fn:List.length
+                                  |> Option.unwrap_or ~default:0);
                               let answer =
                                 Json.to_string
                                   (Json.obj
