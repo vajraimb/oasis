@@ -91,6 +91,7 @@ let oasis_task_summaries = fun (state : state) ->
                   ^ Int.to_string attempt.Oasis_router.latency_ms ^ "ms)";
                 running = false;
                 resumable = true;
+                resume_command = "";
               }
         | _ -> None
       )
@@ -121,23 +122,97 @@ let handle_list_activity = fun (state : state) (ctx : Trail.ctx) ->
     (Json.obj
       [ ("sessions", Json.array (List.map summaries ~fn:Oasis_activity.summary_json)) ])
 
+let int_query = fun ctx name ->
+  query_param ctx name |> Option.and_then ~fn:Int.from_string_opt
+
 let handle_activity_session = fun (state : state) (ctx : Trail.ctx) ->
   let home = discover_home state in
   match (query_param ctx "agent", query_param ctx "id") with
   | (Some agent, Some id) -> (
       match Oasis_activity.observe ~home ~agent ~session_id:id with
-      | Some o -> Trail.json ctx (Oasis_activity.observation_json o)
       | None ->
           Trail.json
             ~status:Net.Http.Status.NotFound
             ctx
             (Json.obj [ ("error", Json.string "没有这段会话") ])
+      | Some o ->
+          let total = String.length o.Oasis_activity.text in
+          let limit =
+            match int_query ctx "limit" with
+            | Some n when n > 0 -> min n (256 * 1024)
+            | _ -> 64 * 1024
+          in
+          let offset =
+            match int_query ctx "offset" with
+            | Some n when n >= 0 -> min n total
+            | _ -> max 0 (total - limit)
+          in
+          let offset = Oasis_activity.utf8_start o.Oasis_activity.text offset in
+          let stop =
+            Oasis_activity.utf8_end o.Oasis_activity.text
+              (min total (offset + limit))
+          in
+          let len = stop - offset in
+          let text = String.sub o.Oasis_activity.text ~offset ~len in
+          let has_more_before = offset > 0 in
+          let has_more_after = offset + len < total in
+          Trail.json ctx
+            (Json.obj
+              [
+                ("agent", Json.string o.Oasis_activity.agent);
+                ("project", Json.string o.Oasis_activity.project);
+                ("session_id", Json.string o.Oasis_activity.session_id);
+                ("running", Json.bool o.Oasis_activity.running);
+                ("text", Json.string text);
+                ("offset", Json.int offset);
+                ("total", Json.int total);
+                ("has_more_before", Json.bool has_more_before);
+                ("has_more_after", Json.bool has_more_after);
+                ( "truncated",
+                  Json.bool (o.Oasis_activity.truncated || has_more_before || has_more_after) );
+                ("source_truncated", Json.bool o.Oasis_activity.truncated);
+                (
+                  "resume_command",
+                  Json.string
+                    (Oasis_activity.resume_command_of ~agent:o.Oasis_activity.agent
+                       ~project:o.Oasis_activity.project
+                       ~session_id:o.Oasis_activity.session_id)
+                );
+              ])
     )
   | _ ->
       Trail.json
         ~status:Net.Http.Status.BadRequest
         ctx
         (Json.obj [ ("error", Json.string "缺少 agent 或 id") ])
+
+(** GET /api/activity/search?q=: full-text search across the recent local
+    session transcripts, with a snippet and the byte offset to open. *)
+let handle_activity_search = fun (state : state) (ctx : Trail.ctx) ->
+  let home = discover_home state in
+  let query =
+    query_param ctx "q" |> Option.map ~fn:String.trim |> Option.unwrap_or ~default:""
+  in
+  if String.is_empty query then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "缺少搜索词 q") ])
+  else if String.length query > 200 then
+    Trail.json ~status:Net.Http.Status.BadRequest ctx
+      (Json.obj [ ("error", Json.string "搜索词最长 200 字节") ])
+  else
+    let limit =
+      match int_query ctx "limit" with
+      | Some n when n > 0 && n <= 50 -> n
+      | _ -> 20
+    in
+    let hits = Oasis_activity.search ~home ~query ~limit in
+    Trail.json ctx
+      (Json.obj
+        [
+          ("query", Json.string query);
+          ("count", Json.int (List.length hits));
+          ("matches", Json.array (List.map hits ~fn:Oasis_activity.hit_json));
+        ])
 
 let mcp_tool_models = fun (state : state) ->
   let config = Sync.Atomic.get state.config in
@@ -166,29 +241,38 @@ let mcp_tool_models = fun (state : state) ->
 let mcp_tool_activity = fun (state : state) (params : Json.t) ->
   let home = discover_home state in
   let limit = mcp_get_int params "limit" |> Option.unwrap_or ~default:10 in
-  let query = mcp_get_str params "query" in
-  let summaries =
-    Oasis_activity.scan ~home ~limit:(max 1 limit) @ oasis_task_summaries state
-  in
-  let summaries =
-    match query with
-    | None -> summaries
-    | Some q ->
-        List.filter summaries ~fn:(fun s ->
-          String.contains s.Oasis_activity.last_excerpt q
-          || String.contains s.Oasis_activity.project q)
-  in
-  if List.is_empty summaries then
-    Ok "no recent agent activity found"
-  else
-    Ok
-      (List.map summaries ~fn:(fun s ->
-        "[" ^ s.Oasis_activity.agent ^ "] " ^ s.Oasis_activity.project
-        ^ " turns=" ^ Int.to_string s.Oasis_activity.turns
-        ^ " tools=" ^ Int.to_string s.Oasis_activity.tools
-        ^ (if s.Oasis_activity.running then " 进行中" else "")
-        ^ "\n   最新: " ^ s.Oasis_activity.last_excerpt)
-      |> String.concat "\n")
+  let limit = max 1 (min 50 limit) in
+  let query = mcp_get_str params "query" |> Option.map ~fn:String.trim in
+  match query with
+  | Some q when not (String.is_empty q) ->
+      let hits = Oasis_activity.search ~home ~query:q ~limit in
+      if List.is_empty hits then Ok ("no session text matched: " ^ q)
+      else
+        Ok
+          (List.map hits ~fn:(fun h ->
+             "[" ^ h.Oasis_activity.agent ^ "] " ^ h.Oasis_activity.project
+             ^ " session=" ^ h.Oasis_activity.session_id
+             ^ " matches=" ^ Int.to_string h.Oasis_activity.match_count
+             ^ (if h.Oasis_activity.running then " 进行中" else "")
+             ^ "\n   " ^ h.Oasis_activity.snippet
+             ^ "\n   resume: " ^ h.Oasis_activity.resume_command)
+           |> String.concat "\n")
+  | _ ->
+      let summaries =
+        Oasis_activity.scan ~home ~limit @ oasis_task_summaries state
+      in
+      if List.is_empty summaries then Ok "no recent agent activity found"
+      else
+        Ok
+          (List.map summaries ~fn:(fun s ->
+             "[" ^ s.Oasis_activity.agent ^ "] " ^ s.Oasis_activity.project
+             ^ " turns=" ^ Int.to_string s.Oasis_activity.turns
+             ^ " tools=" ^ Int.to_string s.Oasis_activity.tools
+             ^ (if s.Oasis_activity.running then " 进行中" else "")
+             ^ "\n   最新: " ^ s.Oasis_activity.last_excerpt
+             ^ (if String.is_empty s.Oasis_activity.resume_command then ""
+                else "\n   resume: " ^ s.Oasis_activity.resume_command))
+           |> String.concat "\n")
 let mcp_tool_ask = fun (state : state) (params : Json.t) ->
   match mcp_get_str params "prompt" with
   | None -> Error "missing required parameter: prompt"

@@ -142,6 +142,7 @@ let build_trail = fun (state : state) ->
           Trail.get "/api/agents" (handle_list_agents state);
           Trail.post "/api/agents/unpark" (handle_unpark_agent state);
           Trail.get "/api/activity" (handle_list_activity state);
+          Trail.get "/api/activity/search" (handle_activity_search state);
           Trail.get "/api/activity/session" (handle_activity_session state);
           Trail.get "/api/requests" (handle_list_requests state);
           Trail.get "/api/feed" (handle_list_feed state);

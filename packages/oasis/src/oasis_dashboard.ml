@@ -448,6 +448,7 @@ body.resizing{cursor:col-resize;user-select:none}
           <button class="railbtn" id="list-hide" title="收起任务栏（[）" style="margin-left:6px">‹</button>
         </div>
       </div>
+      <div style="padding:7px 10px 0"><input id="search" type="search" placeholder="搜索本机会话正文…" title="搜索 Claude / Cursor / Codex / DeepSeek / Grok 等本机会话的完整正文；回车立即搜索" style="width:100%;box-sizing:border-box;background:var(--bg);color:var(--text);border:1px solid var(--line2);border-radius:6px;padding:5px 8px;font-size:12px;outline:none" spellcheck="false" autocomplete="off"></div>
       <div class="lresize" id="lresize" title="拖动调整宽度，双击恢复默认"></div>
       <div class="scroll" id="tasks"><div class="empty">还没有任务</div></div>
     </div>
@@ -559,7 +560,8 @@ const S = { routeFold: localStorage.getItem('oasis_route_fold') === '1', tasks: 
             localAnswers: {}, refs: {}, pendingRef: null, detailTab: 'trace', openTools: new Set(), openText: new Set(),
             threads: [], selKey: null, selThread: null, thread: null, external: [], ext: null,
             git: null, diff: null, reviews: [], pendingReviews: [], needs: [],
-            races: [], raceSel: null, raceSeat: null, raceDiff: {} };
+            races: [], raceSel: null, raceSeat: null, raceDiff: {},
+            searchQuery: '', searchHits: null, searchSeq: 0, extOffset: 0 };
 
 /* ---------- command bar ---------- */
 let mode = '';
@@ -812,8 +814,16 @@ async function send(text, extra, stream) {
 document.querySelectorAll('#filters button').forEach(b => b.onclick = () => {
   S.filter = b.dataset.f;
   document.querySelectorAll('#filters button').forEach(x => x.classList.toggle('on', x === b));
+  if ($('search')) { $('search').value = ''; S.searchQuery = ''; S.searchHits = null; }
   renderList();
 });
+if ($('search')) {
+  $('search').addEventListener('input', scheduleSearch);
+  $('search').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); clearTimeout(searchTimer); runSearch(); }
+    if (e.key === 'Escape') { e.target.value = ''; S.searchQuery = ''; S.searchHits = null; renderList(); }
+  });
+}
 async function loadList() {
   try {
     const [j, th, act, nd] = await Promise.all([
@@ -886,14 +896,73 @@ function needsHtml() {
   }).join('');
   return '<div class="needs"><div class="nh"><b>' + S.needs.length + ' 个需要你</b><span class="dim">agent 在等你回答或批准；处理后会接着原来的会话跑</span></div>' + cards + '</div>';
 }
+function renderSearchList() {
+  const box = $('tasks');
+  const hits = S.searchHits;
+  if (!hits) { box.innerHTML = '<div class="empty">搜索中…</div>'; return; }
+  if (!hits.length) { box.innerHTML = '<div class="empty">没有匹配 “' + esc(S.searchQuery) + '” 的会话正文<br><span style="font-size:12px">只搜索本机最近 60 段 agent 会话</span></div>'; return; }
+  box.innerHTML = '<div class="needs" style="margin:0 0 6px"><div class="nh"><b>' + hits.length + ' 条命中</b><span class="dim">在最近的本机会话正文里搜索 “' + esc(S.searchQuery) + '”</span></div></div>' +
+    hits.map((h, i) => {
+      const name = (EXT[h.agent] || {}).name || h.agent;
+      const base = (h.project || '').split('/').filter(Boolean).pop() || h.project || '';
+      return '<div class="task searchhit" data-hit="' + i + '">' +
+        '<div class="st external">◦</div><div class="t"><span class="tt">' + esc(name) + ' · ' + esc(base) + '</span>' +
+        '<span class="pill">' + h.match_count + ' 处</span></div>' +
+        '<div class="m"><span class="mono dim">' + esc(h.session_id) + '</span><span style="margin-left:auto">' + ago(h.last_ts * 1000) + '</span></div>' +
+        '<div class="muted" style="padding:0 8px 7px 30px;font-size:12px;white-space:pre-wrap">' + esc(h.snippet) + '</div></div>';
+    }).join('');
+  box.querySelectorAll('.searchhit').forEach(el => el.onclick = () => openSearchHit(S.searchHits[+el.dataset.hit]));
+}
+function openSearchHit(h) {
+  if (!h) return;
+  S.ext = { agent: h.agent, session_id: h.session_id, project: h.project, last_ts: h.last_ts,
+    running: h.running, resumable: h.resumable, last_excerpt: h.snippet,
+    resume_command: h.resume_command || '' };
+  S.extOffset = Math.max(0, (h.offset || 0) - 400);
+  S.selKey = 'ext:' + h.agent + ':' + h.session_id;
+  S.selThread = null; S.sel = null; S.extView = null; S.thread = null; S.detail = null;
+  renderList();
+  loadExternal(true);
+  if (isPhone()) {
+    $('work').classList.add('list-off');
+    $('list-toggle').classList.remove('on');
+  }
+}
+let searchTimer = null;
+function scheduleSearch() {
+  const el = $('search');
+  if (!el) return;
+  S.searchQuery = el.value.trim();
+  clearTimeout(searchTimer);
+  if (!S.searchQuery) { S.searchHits = null; renderList(); return; }
+  S.searchHits = null;
+  renderList();
+  searchTimer = setTimeout(runSearch, 250);
+}
+async function runSearch() {
+  const q = S.searchQuery;
+  if (!q) return;
+  const seq = ++S.searchSeq;
+  try {
+    const res = await fetch('/api/activity/search?q=' + encodeURIComponent(q) + '&limit=30');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const j = await res.json();
+    if (seq !== S.searchSeq || S.searchQuery !== q) return;
+    S.searchHits = j.matches || [];
+    renderList();
+  } catch (e) {
+    if (seq === S.searchSeq) { S.searchHits = []; renderList(); toast('搜索失败：' + e.message); }
+  }
+}
 function renderList() {
   const box = $('tasks');
-  const list = visibleTasks();
   const hn = $('h-needs');
   if (hn) {
     hn.style.display = S.needs.length ? '' : 'none';
     hn.innerHTML = S.needs.length ? '<span class="dot warn"></span><b>' + S.needs.length + '</b> 个需要你' : '';
   }
+  if (S.searchQuery) { renderSearchList(); return; }
+  const list = visibleTasks();
   if (!list.length) { box.innerHTML = needsHtml() + '<div class="empty">' + (S.tasks.length || S.threads.length || (S.external || []).length ? '没有符合条件的任务' : '还没有任务<br><span style="font-size:12px">从上方输入，或通过 API / MCP 调用网关</span>') + '</div>'; return; }
   box.innerHTML = needsHtml() + list.map(r => {
     const m = r.mode === 'external' ? '<span class="tag agent">' + esc(r.executor) + '</span>' : r.mode === 'agent' ? '<span class="tag agent">Agent</span>' : r.mode === 'committee' ? '<span class="tag chat">委员会</span>' : (r.mode ? '<span class="tag chat">问答</span>' : '');
@@ -921,6 +990,7 @@ function select(key) {
     S.selThread = null;
     S.sel = null;
     S.ext = r.external;
+    S.extOffset = 0;
     renderList();
     loadExternal(true);
     if (isPhone()) {
@@ -1390,7 +1460,8 @@ async function loadExternal(scrollEnd) {
   const s = S.ext;
   if (!s) return;
   try {
-    const r = await fetch('/api/activity/session?agent=' + encodeURIComponent(s.agent) + '&id=' + encodeURIComponent(s.session_id));
+    const off = Math.max(0, S.extOffset || 0);
+    const r = await fetch('/api/activity/session?agent=' + encodeURIComponent(s.agent) + '&id=' + encodeURIComponent(s.session_id) + '&offset=' + off + '&limit=65536');
     const j = await r.json();
     if (S.ext && S.ext.agent === s.agent && S.ext.session_id === s.session_id) {
       S.extView = r.ok ? j : { error: j.error || '读不到这段会话' };
@@ -1410,21 +1481,34 @@ function renderExternal(scrollEnd) {
   const meta = EXT[s.agent] || { name: s.agent };
   const view = S.extView;
   const text = view && view.text ? view.text : (s.last_excerpt || '');
+  const resumeCmd = (view && view.resume_command) || s.resume_command || '';
+  const pager = view && (view.has_more_before || view.has_more_after)
+    ? '<div class="dim" style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      (view.has_more_before ? '<button class="sbtn" id="ext-earlier" type="button">载入更早</button>' : '') +
+      (view.has_more_after ? '<button class="sbtn" id="ext-later" type="button">载入更多</button>' : '') +
+      '<span>第 ' + ((view.offset || 0) + 1) + '–' + ((view.offset || 0) + (view.text || '').length) + ' / ' + view.total + ' 字节</span></div>'
+    : '';
   const body = !view ? '<div class="empty">读取会话…</div>' :
     view.error ? '<div class="empty">' + esc(view.error) + '</div>' :
     text ? '<pre style="white-space:pre-wrap;font-size:13px;line-height:1.65;margin:0">' + esc(text) + '</pre>' +
-      (view.truncated ? '<div class="dim" style="margin-top:8px">只显示末尾一段</div>' : '') :
+      (view.source_truncated ? '<div class="dim" style="margin-top:8px">源文件超过 512 KB，只读取末尾一段</div>' : '') + pager :
     '<div class="empty">这段会话还没有可读的正文。项目和状态在上面。</div>';
   box.innerHTML =
     '<div class="dhead"><div class="dtitle">' + (esc((s.last_excerpt || '').trim()) || esc((s.project || '').split('/').filter(Boolean).pop() || '外部会话')) + '</div>' +
     '<div class="chips"><span class="pill ' + (s.running ? 'running' : 'ok') + '">' + (s.running ? '进行中' : '最近') + '</span>' +
     '<span class="tag agent">' + esc(meta.name) + '</span>' +
     '<span class="mono dim" style="cursor:pointer" id="ext-path" title="复制项目目录">' + esc(s.project || '') + '</span>' +
-    '<button class="sbtn" id="ext-refresh" type="button">刷新进度</button></div>' +
-    '<div class="route"><span class="k">来源</span><div>这是 ' + esc(meta.name) + ' 自己的会话。Oasis 在这里看进度；下面的输入会用同一个会话接着做，不会停掉它现在的进程。</div></div></div>' +
+    '<button class="sbtn" id="ext-refresh" type="button">刷新进度</button>' +
+    (resumeCmd ? '<button class="sbtn" id="ext-resume-cmd" type="button" title="' + esc(resumeCmd) + '">复制 resume 命令</button>' : '') +
+    '</div>' +
+    '<div class="route"><span class="k">来源</span><div>这是 ' + esc(meta.name) + ' 自己的会话。Oasis 在这里看进度；下面的输入会用同一个会话接着做，不会停掉它现在的进程。' +
+    (resumeCmd ? ' 也可以复制 resume 命令，在终端里直接回到这段会话。' : '') + '</div></div></div>' +
     '<div class="scroll">' + body + '</div>';
   if ($('ext-path')) $('ext-path').onclick = () => copy(s.project || '');
   if ($('ext-refresh')) $('ext-refresh').onclick = () => loadExternal(false);
+  if ($('ext-resume-cmd')) $('ext-resume-cmd').onclick = () => copy(resumeCmd);
+  if ($('ext-earlier')) $('ext-earlier').onclick = () => { S.extOffset = Math.max(0, (view.offset || 0) - 65536); loadExternal(false); };
+  if ($('ext-later')) $('ext-later').onclick = () => { S.extOffset = (view.offset || 0) + (view.text || '').length; loadExternal(false); };
   const sc = box.querySelector('.scroll');
   if (sc) sc.scrollTop = scrollEnd ? sc.scrollHeight : keepTop;
 }

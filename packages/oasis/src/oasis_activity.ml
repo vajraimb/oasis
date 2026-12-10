@@ -19,6 +19,7 @@ type session_summary = {
   last_excerpt: string;
   running: bool;
   resumable: bool;
+  resume_command: string;  (** exact CLI command to reopen this session *)
 }
 
 (** Session files sometimes contain a stray byte. Drop those so the
@@ -60,6 +61,41 @@ let utf8_clean = fun s ->
   in
   go 0
 
+(** Single-quote a shell word. Session ids are allowlisted, but the project
+    path is user-controlled and may contain spaces or quotes. *)
+let shell_quote = fun s ->
+  if String.is_empty s then "''"
+  else "'" ^ String.concat "'\\''" (String.split ~by:"'" s) ^ "'"
+
+(** The command a human can paste into a terminal to reopen this local
+    session. Empty when the CLI has no known resume form. *)
+let resume_command_of = fun ~agent ~project ~session_id ->
+  let id = session_id in
+  let argv =
+    match agent with
+    | "claude" -> Some ("claude", [ "--resume"; id ])
+    | "cursor" -> Some ("cursor-agent", [ "--resume"; id ])
+    | "gemini" -> Some ("gemini", [ "--resume"; id ])
+    | "grok" -> Some ("grok", [ "--resume"; id ])
+    | "codex" -> Some ("codex", [ "resume"; id ])
+    | "deepseek" -> Some ("dsh", [ "--profile"; "headless"; "--session-id"; id ])
+    | "kimi" -> Some ("kimi", [ "--session"; id ])
+    | "pie" -> Some ("pie", [ "--resume"; id ])
+    | "workbuddy" -> Some ("codebuddy", [ "--resume"; id ])
+    | _ -> None
+  in
+  match argv with
+  | None -> ""
+  | Some (command, args) ->
+      let words =
+        command
+        :: List.map args ~fn:(fun a -> if String.equal a id then shell_quote a else a)
+      in
+      let line = String.concat " " words in
+      if String.starts_with ~prefix:"/" project then
+        "cd " ^ shell_quote project ^ " && " ^ line
+      else line
+
 let summary_json = fun (s : session_summary) ->
   Json.obj
     [
@@ -72,6 +108,7 @@ let summary_json = fun (s : session_summary) ->
       ("last_excerpt", Json.string (utf8_clean s.last_excerpt));
       ("running", Json.bool s.running);
       ("resumable", Json.bool s.resumable);
+      ("resume_command", Json.string (utf8_clean s.resume_command));
     ]
 
 let per_agent = 8
@@ -145,6 +182,15 @@ let file_tail = fun path ~n ->
       if len <= n then content
       else String.sub content ~offset:(len - n) ~len:n
 
+(** Tail plus whether the file was larger than the requested window. *)
+let file_tail_bounded = fun path ~n ->
+  match read_text path with
+  | None -> ("", false)
+  | Some content ->
+      let len = String.length content in
+      if len <= n then (content, false)
+      else (String.sub content ~offset:(len - n) ~len:n, true)
+
 let json_str = fun key j ->
   Json.get_field key j
   |> Option.and_then ~fn:Json.get_string
@@ -199,6 +245,7 @@ let row = fun ~agent ~project ~session_id ~last_ts ~turns ~tools ~excerpt ~runni
     last_excerpt = excerpt_of excerpt;
     running;
     resumable = true;
+    resume_command = resume_command_of ~agent ~project ~session_id;
   }
 
 let merge = fun ~limit groups ->
@@ -810,15 +857,29 @@ let safe_id = fun s ->
     in
     chars 0
 
+(** Reading a whole session is bounded. 512 KB is enough for a long working
+    session while keeping one dashboard request cheap; the response can be
+    paged with [offset]/[limit]. *)
+let max_transcript_bytes = 512 * 1024
+
 let clip_text = fun text ->
   let text = String.trim text in
   let len = String.length text in
-  if len <= 8000 then (text, false)
-  else (String.sub text ~offset:(len - 8000) ~len:8000, true)
+  if len <= max_transcript_bytes then (text, false)
+  else
+    let start = ref (len - max_transcript_bytes) in
+    while
+      !start > 0
+      && Char.code (String.get_unchecked text ~at:!start) land 0xC0 = 0x80
+    do
+      start := !start - 1
+    done;
+    (String.sub text ~offset:!start ~len:(len - !start), true)
 
 let texts_of = fun path ~line ->
+  let (body, source_truncated) = file_tail_bounded path ~n:max_transcript_bytes in
   let bits = ref [] in
-  List.for_each (String.split ~by:"\n" (file_tail path ~n:65536)) ~fn:(fun raw ->
+  List.for_each (String.split ~by:"\n" body) ~fn:(fun raw ->
     if not (String.is_empty raw) then
       match Json.from_string raw with
       | Error _ -> ()
@@ -829,7 +890,8 @@ let texts_of = fun path ~line ->
               let t = String.trim t in
               if not (String.is_empty t) then bits := t :: !bits
         ));
-  clip_text (String.concat "\n\n" (List.rev !bits))
+  let (text, clipped) = clip_text (String.concat "\n\n" (List.rev !bits)) in
+  (text, source_truncated || clipped)
 
 let said = fun who text ->
   let text = String.trim text in
@@ -1268,3 +1330,140 @@ let observe = fun ~home ~agent ~session_id ->
             )
       )
     | _ -> None
+
+(* ---------- full-text search ---------- *)
+
+(** One matching session excerpt. [offset] is a byte offset in the parsed
+    transcript returned by [observe], so the dashboard can open the session
+    at that point and page backwards from there. *)
+type hit = {
+  agent: string;
+  project: string;
+  session_id: string;
+  last_ts: float;
+  running: bool;
+  resumable: bool;
+  snippet: string;
+  offset: int;
+  text_len: int;
+  match_count: int;
+  resume_command: string;
+}
+
+let hit_json = fun (h : hit) ->
+  Json.obj
+    [
+      ("agent", Json.string (utf8_clean h.agent));
+      ("project", Json.string (utf8_clean h.project));
+      ("session_id", Json.string (utf8_clean h.session_id));
+      ("last_ts", Json.float h.last_ts);
+      ("running", Json.bool h.running);
+      ("resumable", Json.bool h.resumable);
+      ("snippet", Json.string (utf8_clean h.snippet));
+      ("offset", Json.int h.offset);
+      ("text_len", Json.int h.text_len);
+      ("match_count", Json.int h.match_count);
+      ("resume_command", Json.string (utf8_clean h.resume_command));
+    ]
+
+let is_continuation = fun c -> Char.code c land 0xC0 = 0x80
+
+let utf8_start = fun text i ->
+  let rec go i =
+    if i > 0 && i < String.length text && is_continuation (String.get_unchecked text ~at:i) then
+      go (i - 1)
+    else i
+  in
+  go (max 0 i)
+
+let utf8_end = fun text i ->
+  let len = String.length text in
+  let rec go i =
+    if i < len && is_continuation (String.get_unchecked text ~at:i) then go (i + 1) else i
+  in
+  go (min len i)
+
+(** A short window around a match, never splitting a UTF-8 sequence. *)
+let snippet_at = fun text ~pos ~needle_len ->
+  let len = String.length text in
+  let start = utf8_start text (max 0 (pos - 120)) in
+  let stop = utf8_end text (min len (pos + needle_len + 120)) in
+  let piece = String.sub text ~offset:start ~len:(stop - start) in
+  let prefix = if start > 0 then "…" else "" in
+  let suffix = if stop < len then "…" else "" in
+  prefix ^ piece ^ suffix
+
+(** Substring search on already-lowercased strings. *)
+let find_sub_from = fun text needle ~from ->
+  let n = String.length text and m = String.length needle in
+  if m = 0 then Some (min from n)
+  else
+    let rec go i =
+      if i + m > n then None
+      else if String.equal (String.sub text ~offset:i ~len:m) needle then Some i
+      else go (i + 1)
+    in
+    go (max 0 from)
+
+(** ASCII case-insensitive substring search. Non-ASCII bytes are unchanged by
+    [lowercase_ascii], so offsets stay valid for UTF-8 text. *)
+let find_ci_from = fun text needle ~from ->
+  find_sub_from (String.lowercase_ascii text) (String.lowercase_ascii needle)
+    ~from
+
+(** Search the recent local sessions (the same bounded scan the dashboard
+    already uses). Full transcript text, not just [last_excerpt], is searched.
+    A session can contribute at most three hits; [match_count] is the total
+    number of occurrences in that transcript. *)
+let search = fun ~home ~query ~limit ->
+  let query = String.trim query in
+  let limit = max 1 (min 50 limit) in
+  if String.is_empty query || String.length query > 200 then []
+  else
+    let deadline = now_s () +. 8.0 in
+    let hits = ref [] in
+    let candidates = scan_cached ~home ~limit:60 in
+    List.for_each candidates ~fn:(fun (s : session_summary) ->
+      if List.length !hits >= limit || now_s () > deadline then ()
+      else
+        match observe ~home ~agent:s.agent ~session_id:s.session_id with
+        | None -> ()
+        | Some o ->
+            let text = o.text in
+            let lower_text = String.lowercase_ascii text in
+            let lower_query = String.lowercase_ascii query in
+            let positions = ref [] in
+            let rec scan from count =
+              if count >= 1000 then ()
+              else
+                match find_sub_from lower_text lower_query ~from with
+                | None -> ()
+                | Some pos ->
+                    positions := pos :: !positions;
+                    scan (pos + max 1 (String.length query)) (count + 1)
+            in
+            scan 0 0;
+            let positions = List.rev !positions in
+            let match_count = List.length positions in
+            if match_count > 0 then
+              let per_session = List.take positions ~len:3 in
+              List.for_each per_session ~fn:(fun pos ->
+                if List.length !hits < limit then
+                  hits :=
+                    {
+                      agent = s.agent;
+                      project = s.project;
+                      session_id = s.session_id;
+                      last_ts = s.last_ts;
+                      running = s.running;
+                      resumable = s.resumable;
+                      snippet = snippet_at text ~pos ~needle_len:(String.length query);
+                      offset = pos;
+                      text_len = String.length text;
+                      match_count;
+                      resume_command =
+                        resume_command_of ~agent:s.agent ~project:s.project
+                          ~session_id:s.session_id;
+                    }
+                    :: !hits));
+    List.rev !hits

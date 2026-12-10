@@ -243,7 +243,7 @@ daily 语义）是**每 30s 烧一次请求并污染时延 EMA**。0.3 区分三
 | `POST /v1/chat/completions` | OpenAI 兼容（流式 SSE / 非流式）；头 `X-Oasis-Category` `X-Oasis-Goal` `X-Oasis-Mode` `X-Oasis-Session`；可选 `X-Oasis-Source`（来源标签，默认 `api`）、`X-Oasis-Client-Ref`（原样回显在 `task_started`，供控制台关联自己发起的请求）、`X-Oasis-Agent`（指定 agent）、`X-Oasis-Committee`（委员会成员，§2.4）、`X-Oasis-Thread`（续接对话，§2.6.2；响应头回传本轮所属的对话 id） |
 | `GET /v1/models` | KB 模型列表 |
 | `POST /mcp` | MCP（JSON-RPC 2.0 / Streamable HTTP 简化）12 工具：oasis_ask、oasis_agent_task、oasis_task_status、oasis_status、oasis_decisions、oasis_send_message、oasis_check_inbox、oasis_ask_user（可持久化 gate）、oasis_approve（Claude 权限审批）、oasis_activity、oasis_agents、oasis_models |
-| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate / 待批准审批的「需要你」列表）、**approvals?thread=&limit=**（审批审计）、**notify**（通知通道 + 最近投递结果）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）、**workspace/repo?thread=**（仓库规则 + setup 状态）、**workspace/setup**（`POST {"thread"}` 手动跑 setup）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/approval/decide {"thread","approval","decision":"allow"|"deny","reason"}`（首个决定生效）、`POST /api/notify/test`（发测试通知）、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
+| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务；每段带可复制的 `resume_command`）、**activity/search?q=&limit=**（在最近本机会话的完整正文里搜索，返回 snippet、offset、命中数和 resume 命令）、**activity/session?agent=&id=&offset=&limit=**（分页读正文，单段最多 512 KB；默认返回末尾 64 KB）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate / 待批准审批的「需要你」列表）、**approvals?thread=&limit=**（审批审计）、**notify**（通知通道 + 最近投递结果）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）、**workspace/repo?thread=**（仓库规则 + setup 状态）、**workspace/setup**（`POST {"thread"}` 手动跑 setup）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/approval/decide {"thread","approval","decision":"allow"|"deny","reason"}`（首个决定生效）、`POST /api/notify/test`（发测试通知）、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
 | `WS /ws` | 实时推送：decision + 事件流（task_started → routed → attempt_started → attempt_finished → **[0.3 新增]** handoff → task_done，以及 agent 的 `agent_step`） |
 | `GET /` | 控制台（§2.6）：工作台（任务列表 / 任务详情 / 需要你处理 + 资源）与诊断页（账户明细、原始决策、过程图、agent 盘点、会话活动、收件箱） |
 
@@ -251,7 +251,9 @@ daily 语义）是**每 30s 烧一次请求并污染时延 EMA**。0.3 区分三
 
 ### 2.6 控制台与任务流
 
-工作台任务列表同时列出本机 agent 自己正在做的会话（Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok）。点开可以看项目目录和最近正文；在下方继续会指定对应 agent、原来的目录，并用 `X-Oasis-Resume` 续接那个会话。Oasis 不向这些进程发停止信号。
+工作台任务列表同时列出本机 agent 自己正在做的会话（Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok）。点开可以看项目目录和正文；在下方继续会指定对应 agent、原来的目录，并用 `X-Oasis-Resume` 续接那个会话。Oasis 不向这些进程发停止信号。
+
+任务列表顶部的搜索框调用 `/api/activity/search`，搜索的是完整正文而不只是摘要；结果点开直接跳到命中的位置。会话详情用 `/api/activity/session` 分页读正文（默认末尾 64 KB，可载入更早/更多），并显示一条可复制的 `resume_command`，方便在终端里回到同一段会话。
 
 `Oasis_feed` 在 `broadcast_event` 处把每个事件折叠进按 `request_id` 的任务记录（内存，保留最近 200 条，
 重启清空）：标题（最后一条 user 消息，折叠空白）、来源（api / mcp / dashboard）、执行者、状态、时间线、
@@ -784,7 +786,7 @@ Oasis 是一个能 spawn `claude --dangerously-skip-permissions` 的 HTTP 服务
 | signals（EMA/熔断/in_flight） | 内存 `ConcurrentHashMap` | — | 丢失 | 重启后熔断清零是**预期行为**；**[0.3 新增]** `parked_until` 例外，持久化到 `<data_dir>/parked.json`，否则重启会让已没钱的账户重新进池 |
 | session pin | 内存 | — | 丢失 | TTL 由 `policy.session_ttl_s` 控制 |
 | decisions | 内存环形缓冲（200）+ `<data_dir>/decisions.jsonl` | 追加 | 保留 | **[0.3 新增]** 保留最近 1000 条（启动时及每 1000 次追加压缩一次）；`/api/decisions?limit=` 返回本次运行的决策 + 历史 |
-| task 句柄 | 内存 | — | 丢失 | 重启后 `oasis_task_status` 对旧 task_id 返回 `unknown`，不返回 failed |
+| task 句柄 | 内存 | — | 丢失 | 重启后 `oasis_task_status` 对旧 task_id 返回 `unknown`，不返回 failed；已完成/失败的结果保留 1 小时，调度器每分钟清理（运行中的任务不清理） |
 
 **decision schema 版本**：每条 decision 带 `"schema": 2`（0.2 为隐式 1）；新增字段只增不改，
 消费者忽略未知字段。
