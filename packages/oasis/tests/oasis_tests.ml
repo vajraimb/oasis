@@ -621,6 +621,37 @@ timeout_s = 0
           )
     )
 
+let test_config_allowed_origins = fun _ctx ->
+  let suffix = Int.to_string (Signals.now_ms ()) in
+  let load_source tag source =
+    let name = "./.oasis-test-config-origins-" ^ tag ^ "-" ^ suffix ^ ".toml" in
+    let path = Path.from_string name |> Result.unwrap in
+    match Fs.write source path with
+    | Error e -> Error ("write config failed: " ^ IO.error_message e)
+    | Ok () ->
+        let result = Config.load name in
+        let _ = Fs.remove_file path in
+        result
+  in
+  let origins source = load_source "ok" source |> Result.map ~fn:(fun cfg -> cfg.Config.allowed_origins) in
+  let rejected tag value =
+    match load_source tag ("[server]\nallowed_origins = " ^ value ^ "\n") with
+    | Ok _ -> false
+    | Error e -> String.contains e "server.allowed_origins"
+  in
+  Test.assert_equal ~expected:(Ok []) ~actual:(origins "[server]\nport = 8788\n");
+  Test.assert_equal
+    ~expected:(Ok [ "https://mac.tail0a1b2c.ts.net:8443"; "http://box.lan" ])
+    ~actual:(origins "[server]\nallowed_origins = [\"https://Mac.Tail0a1b2c.ts.net:8443\", \" http://box.lan \"]\n");
+  Test.assert_equal ~expected:true ~actual:(rejected "slash" "[\"https://mac.tail0a1b2c.ts.net:8443/\"]");
+  Test.assert_equal ~expected:true ~actual:(rejected "path" "[\"https://mac.tail0a1b2c.ts.net:8443/ws\"]");
+  Test.assert_equal ~expected:true ~actual:(rejected "noscheme" "[\"mac.tail0a1b2c.ts.net:8443\"]");
+  Test.assert_equal ~expected:true ~actual:(rejected "star" "[\"*\"]");
+  Test.assert_equal ~expected:true ~actual:(rejected "wild" "[\"https://*.ts.net\"]");
+  Test.assert_equal ~expected:true ~actual:(rejected "string" "\"https://mac.tail0a1b2c.ts.net:8443\"");
+  Test.assert_equal ~expected:true ~actual:(rejected "mixed" "[\"https://mac.tail0a1b2c.ts.net:8443\", 1]");
+  Ok ()
+
 let test_notify_dedup_and_payload = fun _ctx ->
   let thread_id = "__notify_test_" ^ Int.to_string (Signals.now_ms ()) in
   Test.assert_equal ~expected:true
@@ -652,6 +683,7 @@ let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
     server_port = 0;
     data_dir = unique_dir "gw";
     auth_token_env = None;
+    allowed_origins = [];
     notify = { Config.default_notify with notify_enabled = false };
     approval = Config.default_approval;
     workspace_dir = "";
@@ -2395,6 +2427,7 @@ let mk_config_agents = fun ~accounts ~kb ~routes ~max_fallback ~agents ->
     server_port = 0;
     data_dir = unique_dir "gw";
     auth_token_env = None;
+    allowed_origins = [];
     notify = { Config.default_notify with notify_enabled = false };
     approval = Config.default_approval;
     workspace_dir = "";
@@ -3526,6 +3559,40 @@ let ws_connect = fun ~port ->
           )
       in
       head ""
+
+(** Status code of a [/ws] upgrade request sent with the given [Origin]. *)
+let ws_handshake_status = fun ~port ~origin ->
+  match Net.TcpStream.connect (Net.Addr.tcp Net.Addr.loopback port) with
+  | Error _ -> -1
+  | Ok s ->
+      let origin_line =
+        match origin with
+        | Some o -> "Origin: " ^ o ^ "\r\n"
+        | None -> ""
+      in
+      let req =
+        IO.Bytes.from_string
+          ("GET /ws HTTP/1.1\r\nHost: gw\r\n" ^ origin_line
+          ^ "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+      in
+      let _ = Net.TcpStream.write s req ~pos:0 ~len:(IO.Bytes.length req) () in
+      let buf = IO.Bytes.create ~size:4096 in
+      let rec status_line acc =
+        match String.split ~by:"\r\n" acc with
+        | line :: _ :: _ -> line
+        | _ -> (
+            match Net.TcpStream.read s buf ~timeout:(Time.Duration.from_secs 5) () with
+            | Ok n when n > 0 -> status_line (acc ^ IO.Bytes.sub_string buf ~offset:0 ~len:n)
+            | _ -> acc
+          )
+      in
+      let line = status_line "" in
+      Net.TcpStream.close s;
+      (
+        match String.split ~by:" " line with
+        | _ :: code :: _ -> Int.from_string_opt code |> Option.unwrap_or ~default:(-1)
+        | _ -> -1
+      )
 
 let ws_frames = fun data ->
   let byte i = Char.to_int (String.get_unchecked data ~at:i) in
@@ -6303,7 +6370,13 @@ let test_gateway_bearer_auth = fun _ctx ->
   match start_mocks 1 with
   | Error e -> Error e
   | Ok mocks -> (
-      let config = { (handoff_config mocks) with Config.auth_token_env = Some var } in
+      let config =
+        {
+          (handoff_config mocks) with
+          Config.auth_token_env = Some var;
+          allowed_origins = [ "https://mac.tail0a1b2c.ts.net:8443" ];
+        }
+      in
       match Gateway.start ~config_path:None ~config ~port:0 () with
       | Error e -> Error ("gateway: " ^ e)
       | Ok gw ->
@@ -6349,6 +6422,15 @@ let test_gateway_bearer_auth = fun _ctx ->
                 ~method_:"GET"
                 ~path:"/api/accounts"
                 ~headers:[ ("Host", "127.0.0.1:9899"); ("Cf-Connecting-Ip", "203.0.113.8") ]);
+          (* server.allowed_origins is not a second way past the token *)
+          Test.assert_equal
+            ~expected:401
+            ~actual:
+              (status
+                ~method_:"GET"
+                ~path:"/api/accounts"
+                ~headers:
+                  [ ("Host", "mac.tail0a1b2c.ts.net:8443"); ("Origin", "https://mac.tail0a1b2c.ts.net:8443") ]);
           let _ = Env.remove ~var in
           Ok ()
     )
@@ -6382,6 +6464,13 @@ let test_gateway_loopback_guards = fun _ctx ->
           Test.assert_equal
             ~expected:403
             ~actual:(status ~method_:"POST" ~path:"/v1/chat/completions" ~headers:[ ("Origin", "https://evil.example") ]);
+          Test.assert_equal
+            ~expected:403
+            ~actual:
+              (status ~method_:"GET" ~path:"/api/accounts" ~headers:[ ("Origin", "https://mac.tail0a1b2c.ts.net:8443") ]);
+          Test.assert_equal
+            ~expected:403
+            ~actual:(ws_handshake_status ~port:gw.port ~origin:(Some "https://mac.tail0a1b2c.ts.net:8443"));
           Test.assert_equal ~expected:405 ~actual:(status ~method_:"GET" ~path:"/api/reload" ~headers:[]);
           (
             match gw_get ~port:gw.port ~path:"/api/accounts" with
@@ -6389,6 +6478,72 @@ let test_gateway_loopback_guards = fun _ctx ->
                 Test.assert_equal ~expected:true ~actual:(String.contains body "\"cost_routing_effective\":false")
             | Error e -> Test.assert_equal ~expected:"" ~actual:e
           );
+          Ok ()
+    )
+
+(** A private reverse proxy (Tailscale Serve) forwards to the loopback port
+    and keeps the browser's [Origin]. Only an origin listed in
+    [server.allowed_origins] gets through, and only on a full match. *)
+let test_gateway_allowed_origins = fun _ctx ->
+  match start_mocks 1 with
+  | Error e -> Error e
+  | Ok mocks -> (
+      let allowed = "https://mac.tail0a1b2c.ts.net:8443" in
+      let config = { (handoff_config mocks) with Config.allowed_origins = [ allowed ] } in
+      Mock.set_scenario (nth_mock mocks 0) { (Mock.default_scenario) with body = openai_ok_body ~content:"routed" };
+      match Gateway.start ~config_path:None ~config ~port:0 () with
+      | Error e -> Error ("gateway: " ^ e)
+      | Ok gw ->
+          let port = gw.port in
+          let origin_headers origin =
+            match origin with
+            | Some o -> [ ("Host", "mac.tail0a1b2c.ts.net:8443"); ("Origin", o) ]
+            | None -> [ ("Host", "mac.tail0a1b2c.ts.net:8443") ]
+          in
+          let get origin =
+            match gw_req ~method_:"GET" ~port ~path:"/api/accounts" ~headers:(origin_headers origin) ~body:"" with
+            | Ok (s, _) -> s
+            | Error _ -> -1
+          in
+          let post origin =
+            match
+              gw_post ~port ~path:"/v1/chat/completions"
+                ~headers:(("Content-Type", "application/json") :: origin_headers origin)
+                ~body:"{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"q\"}]}"
+            with
+            | Ok (s, _) -> s
+            | Error _ -> -1
+          in
+          let label origin = Option.unwrap_or origin ~default:"(none)" in
+          let admitted = [ Some allowed; None; Some "http://127.0.0.1:9899"; Some "http://localhost:9899" ] in
+          let refused =
+            [
+              Some "https://mac.tail0a1b2c.ts.net:8444";
+              Some "https://mac.tail0a1b2c.ts.net";
+              Some "http://mac.tail0a1b2c.ts.net:8443";
+              Some "https://other.tail0a1b2c.ts.net:8443";
+              Some "https://mac.tail0a1b2c.ts.net:8443.evil.example";
+              Some "https://mac.tail0a1b2c.ts.net:8443/";
+              Some "https://evil.example";
+              Some "null";
+            ]
+          in
+          let expect_http status origin =
+            Test.assert_equal
+              ~expected:(label origin, [ status; status ])
+              ~actual:(label origin, [ get origin; post origin ])
+          in
+          let expect_ws status origin =
+            Test.assert_equal
+              ~expected:(label origin, status)
+              ~actual:(label origin, ws_handshake_status ~port ~origin)
+          in
+          List.for_each admitted ~fn:(expect_http 200);
+          List.for_each refused ~fn:(expect_http 403);
+          (* /ws last: each upgraded socket is closed by the helper, and a
+             chat request after that would broadcast to it *)
+          List.for_each admitted ~fn:(expect_ws 101);
+          List.for_each refused ~fn:(expect_ws 403);
           Ok ()
     )
 
@@ -7640,6 +7795,7 @@ let tests =
     case "config: TOML parse" test_config_toml_parse;
     case "config: notify defaults and overrides" test_config_notify;
     case "config: approval defaults and overrides" test_config_approval;
+    case "config: server.allowed_origins parses and validates" test_config_allowed_origins;
     case "notify: dedup and webhook payload" test_notify_dedup_and_payload;
     case "config: enabled=false parses as disabled" test_config_enabled_false_parses;
     case ~size:Test.Large "git: worktree isolation, diff and branch retention" test_git_worktree_isolation_and_diff;
@@ -7785,6 +7941,7 @@ let tests =
     case ~size:Test.Large "gateway: model \"auto\" / \"oasis\" lets Oasis route" test_gateway_model_auto_routes;
     case ~size:Test.Large "gateway: bearer auth on /v1, /api, /mcp, /ws" test_gateway_bearer_auth;
     case ~size:Test.Large "gateway: loopback-only without a token; GET /api/reload is 405" test_gateway_loopback_guards;
+    case ~size:Test.Large "gateway: server.allowed_origins admits one exact origin" test_gateway_allowed_origins;
     case ~size:Test.Large "gateway: decisions.jsonl survives a restart" test_gateway_decisions_survive_restart;
     case ~size:Test.Large "gateway: streaming usage chunk feeds the ledger" test_gateway_stream_usage_recorded;
     case "thread: history messages are oldest first" test_thread_history_oldest_first;

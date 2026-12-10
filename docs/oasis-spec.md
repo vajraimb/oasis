@@ -507,7 +507,7 @@ spec 只约束**语义**：
 ### 2.7 配置（oasis.toml）
 
 ```toml
-[server]          # host / port / data_dir（默认 ~/.oasis/data）/ [0.3] auth_token_env / workspace_dir（默认 ~/.oasis/workspaces）
+[server]          # host / port / data_dir（默认 ~/.oasis/data）/ [0.3] auth_token_env / allowed_origins / workspace_dir（默认 ~/.oasis/workspaces）
                   # 路径支持 ~/ 写法；配置文件默认 $OASIS_HOME/oasis.toml（即 ~/.oasis/oasis.toml），首次运行自动生成
 [workspace]       # mode = "dir" | "worktree" | "auto"（默认 dir）/ worktree_root（默认 ~/.oasis/worktrees）
                   # run_repo_hooks（默认 false）：自动跑 oasis.yaml 的 setup/archive；false 时只能手动跑 setup
@@ -746,6 +746,10 @@ Oasis 是一个能 spawn `claude --dangerously-skip-permissions` 的 HTTP 服务
 - 未设置 token 时，带 `Origin` 头的请求要求 Origin 主机为回环地址（`localhost` / `127.*` / `::1`），
   否则 403。原因：响应带 `Access-Control-Allow-Origin: *`，不加此检查任何网页都能经浏览器驱动本机 agent
   （CSRF / DNS rebinding）
+- `server.allowed_origins`（字符串数组，默认空）：未设置 token 时额外放行的浏览器 Origin，用于本机
+  反向代理（如 Tailscale Serve）转发到回环端口的 dashboard。与请求的 `Origin` 头整串精确匹配
+  （scheme、主机、端口都要一致），不支持通配符；条目必须是 `scheme://host[:port]`，带路径或结尾 `/`
+  时配置加载失败。只放宽 Origin 检查：peer 仍须是回环地址，设置了 token 时经隧道的请求仍须带 Bearer
 - token 比较为常量时间；token 每次请求从环境变量读取（轮换无需重启）；CLI 从 `OASIS_AUTH_TOKEN` 读取；
   dashboard 支持 `/?token=…` 一次性写入 `localStorage`
 
