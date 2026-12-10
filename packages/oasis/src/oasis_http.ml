@@ -136,6 +136,7 @@ let build_trail = fun (state : state) ->
                 [
                   ("error", Json.string "MCP uses POST (Streamable HTTP)");
                 ]));
+          Trail.get "/api/health" (handle_health state);
           Trail.get "/api/accounts" (handle_list_accounts state);
           Trail.get "/api/decisions" (handle_list_decisions state);
           Trail.get "/api/ledger" (handle_list_ledger state);

@@ -47,9 +47,27 @@ let start = fun ~config_path ?(config : Oasis_config.t option) ~port () ->
         ^ config.Oasis_config.server_host
         ^ " is not loopback: set server.auth_token_env to an environment variable holding a token")
   | Ok config ->
+      let build_commit =
+        match Env.var Env.String ~name:"OASIS_BUILD_COMMIT" with
+        | Some c when not (String.is_empty (String.trim c)) -> String.trim c
+        | _ -> (
+            match Env.current_dir () with
+            | Ok cwd -> (
+                match
+                  Oasis_git.capture ~cwd:(Path.to_string cwd)
+                    [ "rev-parse"; "--short"; "HEAD" ]
+                with
+                | Ok (out, _, _, _) -> String.trim out
+                | Error e ->
+                    eprintln ("[oasis] build commit unavailable: " ^ e);
+                    "")
+            | Error _ -> "")
+      in
       let state =
         {
           config_path;
+          started_ms = Oasis_signals.now_ms ();
+          build_commit;
           config = Sync.Atomic.make config;
           ledger =
             Oasis_ledger.init
