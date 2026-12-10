@@ -14,6 +14,11 @@ host = "127.0.0.1"
 port = 9899
 # data_dir = "~/.oasis/data"            # default / 默认
 # auth_token_env = "OASIS_AUTH_TOKEN"   # require a Bearer token; mandatory for non-loopback hosts
+# Browser origins, besides loopback, that may call the gateway when no token
+# is set, e.g. the dashboard behind Tailscale Serve. Each entry must equal the
+# browser's Origin header in full: scheme, host and port. No wildcards.
+# 未设 token 时额外放行的浏览器 Origin（如 Tailscale Serve 后面的 dashboard），整串精确匹配。
+# allowed_origins = ["https://mac.example.ts.net:8443"]
 
 # ---------------------------------------------------------------------------
 # Models: what each model is good at. The router scores candidates on these.
