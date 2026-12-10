@@ -248,7 +248,7 @@ let tools_list = fun () ->
       tool
         ~name:"oasis_activity"
         ~description:
-          "Recent activity of local agents: which projects they worked on, how many turns/tool calls, and the latest message. Optional query filters by keyword."
+          "Recent activity of local agents: which projects they worked on, how many turns/tool calls, and the latest message. With query, searches the full text of recent sessions and returns snippets plus a copyable resume command."
         ~input_schema:
           (Json.obj
             [
@@ -258,7 +258,7 @@ let tools_list = fun () ->
                 Json.obj
                   [
                     ("limit", int_prop ~description:"Max sessions to return (default 10).");
-                    ("query", str_prop ~required:false ~description:"Filter sessions whose project or last message contains this.");
+                    ("query", str_prop ~required:false ~description:"Search full session text (not only the summary) for this keyword; returns matching snippets and resume commands.");
                   ]
               );
             ]);

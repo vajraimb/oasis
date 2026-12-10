@@ -255,11 +255,18 @@ let drain_all = fun (state : state) ->
   |> List.for_each ~fn:(fun th -> drain_thread state th)
 
 (** Polling is enough: turns are long, and a one-second delay after a turn
-    ends is invisible next to the work itself. *)
+    ends is invisible next to the work itself. Every minute the same loop
+    also drops finished async task results that nobody polled any more. *)
 let start = fun (state : state) ->
+  let ticks = ref 0 in
   let rec loop () =
     sleep (Time.Duration.from_secs 1);
     (try drain_all state with _ -> ());
+    ticks := !ticks + 1;
+    if !ticks mod 60 = 0 then
+      ignore
+        (Oasis_task.prune state.tasks ~now_ms:(Oasis_signals.now_ms ())
+           ~ttl_ms:Oasis_task.default_ttl_ms);
     loop ()
   in
   ignore (spawn loop)

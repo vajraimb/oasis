@@ -3057,6 +3057,9 @@ let test_activity_scan_fixture = fun _ctx ->
         Test.assert_equal
           ~expected:true
           ~actual:(String.contains s.Activity.last_excerpt "好的");
+        Test.assert_equal
+          ~expected:"cd '/Users/vajra/demo' && claude --resume 's1'"
+          ~actual:s.Activity.resume_command;
         Ok ()
   )
 
@@ -3197,6 +3200,144 @@ let test_activity_scan_local_agents = fun _ctx ->
       );
       if String.is_empty !missing then Ok () else Error ("activity missing " ^ !missing)
     )
+
+let test_activity_search_and_transcript = fun _ctx ->
+  let fake = "./.oasis-test-data/fake-home-search" in
+  let filler = fun prefix n -> String.concat "" (List.init ~count:n ~fn:(fun _ -> prefix)) in
+  let early = "needle-alpha " ^ filler "早期内容 " 800 in
+  let late = "tail-marker " ^ filler "尾部内容 " 800 in
+  let lines =
+    "{\"type\":\"user\",\"sessionId\":\"s-search\",\"cwd\":\"/tmp/search proj\",\"message\":{\"role\":\"user\",\"content\":\""
+    ^ early ^ "\"}}\n"
+    ^ "{\"type\":\"assistant\",\"sessionId\":\"s-search\",\"cwd\":\"/tmp/search proj\",\"message\":{\"role\":\"assistant\",\"content\":\""
+    ^ late ^ "\"}}\n"
+  in
+  write_fixture (fake ^ "/.claude/projects/demo/s-search.jsonl") lines;
+  (match Activity.observe ~home:fake ~agent:"claude" ~session_id:"s-search" with
+   | None -> Error "observe returned none"
+   | Some o ->
+       Test.assert_equal ~expected:true ~actual:(String.contains o.Activity.text "needle-alpha");
+       Test.assert_equal ~expected:true ~actual:(String.contains o.Activity.text "tail-marker");
+       Test.assert_equal ~expected:true ~actual:(String.length o.Activity.text > 8000);
+       Test.assert_equal ~expected:false ~actual:o.Activity.truncated;
+       Ok ());
+  let hits = Activity.search ~home:fake ~query:"needle-alpha" ~limit:5 in
+  Test.assert_equal ~expected:1 ~actual:(List.length hits);
+  (match List.head hits with
+   | None -> ()
+   | Some h ->
+       Test.assert_equal ~expected:"claude" ~actual:h.Activity.agent;
+       Test.assert_equal ~expected:"s-search" ~actual:h.Activity.session_id;
+       Test.assert_equal ~expected:true ~actual:(String.contains h.Activity.snippet "needle-alpha");
+       Test.assert_equal ~expected:1 ~actual:h.Activity.match_count;
+       Test.assert_equal
+         ~expected:"cd '/tmp/search proj' && claude --resume 's-search'"
+         ~actual:h.Activity.resume_command;
+       ());
+  let upper = Activity.search ~home:fake ~query:"NEEDLE-ALPHA" ~limit:5 in
+  Test.assert_equal ~expected:1 ~actual:(List.length upper);
+  let missing = Activity.search ~home:fake ~query:"definitely-not-here" ~limit:5 in
+  Test.assert_equal ~expected:0 ~actual:(List.length missing);
+  Test.assert_equal
+    ~expected:"cd '/tmp/p' && codex resume 'cx1'"
+    ~actual:(Activity.resume_command_of ~agent:"codex" ~project:"/tmp/p" ~session_id:"cx1");
+  Test.assert_equal
+    ~expected:"cd '/tmp/p' && dsh --profile headless --session-id 'dsh1'"
+    ~actual:(Activity.resume_command_of ~agent:"deepseek" ~project:"/tmp/p" ~session_id:"dsh1");
+  Test.assert_equal
+    ~expected:""
+    ~actual:(Activity.resume_command_of ~agent:"zcode" ~project:"/tmp/p" ~session_id:"t1");
+  Ok ()
+
+let test_gateway_activity_search_and_paging = fun _ctx ->
+  let fake = "./.oasis-test-data/fake-home-api-search" in
+  let filler = String.concat "" (List.init ~count:900 ~fn:(fun _ -> "接口内容 ")) in
+  let early = "api-needle " ^ filler in
+  let lines =
+    "{\"type\":\"user\",\"sessionId\":\"s-api\",\"cwd\":\"/tmp/api-search\",\"message\":{\"role\":\"user\",\"content\":\""
+    ^ early ^ "\"}}\n"
+  in
+  write_fixture (fake ^ "/.claude/projects/demo/s-api.jsonl") lines;
+  let config =
+    mk_config_agents
+      ~accounts:[ mk_account "acc_api" ]
+      ~agents:[ mk_agent ~command:(fix "claude") ~home:fake "claude_code" ]
+      ~kb:[ mk_kb_model "m-x" ]
+      ~routes:[]
+      ~max_fallback:0
+  in
+  match Gateway.start ~config_path:None ~config ~port:0 () with
+  | Error e -> Error ("gateway: " ^ e)
+  | Ok gw ->
+      let search =
+        match gw_get ~port:gw.port ~path:"/api/activity/search?q=api-needle&limit=5" with
+        | Error e -> Error ("search: " ^ e)
+        | Ok (status, body) ->
+            Test.assert_equal ~expected:200 ~actual:status;
+            (match Json.from_string body with
+             | Error _ -> Error "search json"
+             | Ok j ->
+                 Test.assert_equal ~expected:1
+                   ~actual:(Steps.int_field j "count" |> Option.unwrap_or ~default:0);
+                 let match0 =
+                   Json.get_field "matches" j |> Option.and_then ~fn:Json.get_array
+                   |> Option.and_then ~fn:List.head
+                 in
+                 (match match0 with
+                  | None -> Error "no search match"
+                  | Some m ->
+                      Test.assert_equal ~expected:"claude"
+                        ~actual:(Steps.str m "agent" |> Option.unwrap_or ~default:"");
+                      Test.assert_equal ~expected:"s-api"
+                        ~actual:(Steps.str m "session_id" |> Option.unwrap_or ~default:"");
+                      Test.assert_equal ~expected:true
+                        ~actual:(Steps.str m "snippet"
+                                 |> Option.map ~fn:(fun s -> String.contains s "api-needle")
+                                 |> Option.unwrap_or ~default:false);
+                      Test.assert_equal
+                        ~expected:"cd '/tmp/api-search' && claude --resume 's-api'"
+                        ~actual:(Steps.str m "resume_command" |> Option.unwrap_or ~default:"");
+                      Ok ()))
+      in
+      (match search with
+       | Error e -> Error e
+       | Ok () -> (
+           match
+             gw_get ~port:gw.port
+               ~path:"/api/activity/session?agent=claude&id=s-api&offset=0&limit=100"
+           with
+           | Error e -> Error ("session: " ^ e)
+           | Ok (status, body) ->
+               Test.assert_equal ~expected:200 ~actual:status;
+               (match Json.from_string body with
+                | Error _ -> Error "session json"
+                | Ok j ->
+                    Test.assert_equal ~expected:0
+                      ~actual:(Steps.int_field j "offset" |> Option.unwrap_or ~default:(-1));
+                    Test.assert_equal ~expected:true
+                      ~actual:(Steps.bool_field j "has_more_after");
+                    Test.assert_equal ~expected:false
+                      ~actual:(Steps.bool_field j "source_truncated");
+                    Test.assert_equal ~expected:true
+                      ~actual:(Steps.str j "text"
+                               |> Option.map ~fn:(fun t -> String.contains t "api-needle")
+                               |> Option.unwrap_or ~default:false);
+                    Ok ())))
+
+let test_task_idle_prune = fun _ctx ->
+  let t = Oasis.Task.init () in
+  let ttl = 1000 in
+  let now = Signals.now_ms () in
+  let _ = Oasis.Task.insert t ~task_id:"done" in
+  let _ = Oasis.Task.set t ~task_id:"done" ~status:(Oasis.Task.Done "answer") in
+  let _ = Oasis.Task.insert t ~task_id:"running" in
+  Test.assert_equal ~expected:0 ~actual:(Oasis.Task.prune t ~now_ms:now ~ttl_ms:ttl);
+  Test.assert_equal ~expected:1 ~actual:(Oasis.Task.prune t ~now_ms:(now + (2 * ttl)) ~ttl_ms:ttl);
+  Test.assert_equal ~expected:None ~actual:(Oasis.Task.get t ~task_id:"done");
+  (match Oasis.Task.get t ~task_id:"running" with
+   | Some Oasis.Task.Running -> ()
+   | _ -> panic "running task was pruned");
+  Ok ()
 
 let test_signals_release_in_flight = fun _ctx ->
   let s = Signals.mark_in_flight (Signals.fresh ()) in
@@ -7590,6 +7731,9 @@ let tests =
     case "discover: scan fixture" test_discover_scan_fixture;
     case "activity: scan fixture" test_activity_scan_fixture;
     case "activity: local agents" test_activity_scan_local_agents;
+    case "activity: search and full transcript" test_activity_search_and_transcript;
+    case "activity: gateway search and paging" test_gateway_activity_search_and_paging;
+    case "task: idle prune" test_task_idle_prune;
     case ~size:Test.Large "gateway: inbox MCP roundtrip" test_gateway_inbox_mcp;
     case ~size:Test.Large "gateway: MCP approval allows and denies" test_gateway_approval_mcp;
     case ~size:Test.Large "agent: HOME env injection" test_agent_home_env_injection;
