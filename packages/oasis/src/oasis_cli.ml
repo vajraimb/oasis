@@ -561,6 +561,7 @@ let run_self_test = fun () ->
                 workspace_dir = "";
                 workspace_mode = Oasis.Config.Dir;
                 worktree_root = "./.oasis-selftest-data/worktrees";
+    run_repo_hooks = false;
                 agents = [];
                 accounts = [ mk_account "mock_a" mock_a.pool.port; mk_account "mock_b" mock_b.pool.port ];
                 kb;

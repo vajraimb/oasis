@@ -53,6 +53,7 @@ let bench_config =
     workspace_dir = "";
     workspace_mode = Oasis.Config.Dir;
     worktree_root = "./.oasis-bench-data/worktrees";
+    run_repo_hooks = false;
     agents = [];
     accounts =
       [

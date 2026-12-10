@@ -243,7 +243,7 @@ daily 语义）是**每 30s 烧一次请求并污染时延 EMA**。0.3 区分三
 | `POST /v1/chat/completions` | OpenAI 兼容（流式 SSE / 非流式）；头 `X-Oasis-Category` `X-Oasis-Goal` `X-Oasis-Mode` `X-Oasis-Session`；可选 `X-Oasis-Source`（来源标签，默认 `api`）、`X-Oasis-Client-Ref`（原样回显在 `task_started`，供控制台关联自己发起的请求）、`X-Oasis-Agent`（指定 agent）、`X-Oasis-Committee`（委员会成员，§2.4）、`X-Oasis-Thread`（续接对话，§2.6.2；响应头回传本轮所属的对话 id） |
 | `GET /v1/models` | KB 模型列表 |
 | `POST /mcp` | MCP（JSON-RPC 2.0 / Streamable HTTP 简化）12 工具：oasis_ask、oasis_agent_task、oasis_task_status、oasis_status、oasis_decisions、oasis_send_message、oasis_check_inbox、oasis_ask_user（可持久化 gate）、oasis_approve（Claude 权限审批）、oasis_activity、oasis_agents、oasis_models |
-| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate / 待批准审批的「需要你」列表）、**approvals?thread=&limit=**（审批审计）、**notify**（通知通道 + 最近投递结果）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/approval/decide {"thread","approval","decision":"allow"|"deny","reason"}`（首个决定生效）、`POST /api/notify/test`（发测试通知）、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
+| `GET /api/*` | accounts（状态）、decisions（决策）、ledger（账本）、reload（热重载）、inbox（未读）、agents（盘点 + 已配置 agent 的信号）、activity（本机 Claude、Cursor、Codex、DeepSeek Harness、ZCode、WorkBuddy、Grok 的会话，加上 Oasis 自己派出的任务）、requests（审计）、**feed**（最近任务摘要）、**feed/task?id=**（单任务：路由说明 + 时间线 + 回答）、**threads?limit=**（最近对话摘要）、**thread?id=**（整段对话：各轮问答 + agent 会话 id + gates/queue/state；不存在 404）、**needs**（open gate / 待批准审批的「需要你」列表）、**approvals?thread=&limit=**（审批审计）、**notify**（通知通道 + 最近投递结果）、**thread/queue?thread=**（排队消息）、**workspace?id=**（任务工作目录里的文件列表）、**workspace/file?id=&path=**（读一个产出文件，文本最多 512 KB）、**workspace/repo?thread=**（仓库规则 + setup 状态）、**workspace/setup**（`POST {"thread"}` 手动跑 setup）；`POST /api/thread/delete {"id"|"task", "files"}`（删除对话或无对话的任务，§2.6.5）、**alerts**（需要处理的问题 + 可复制的修复命令）；`POST /api/gate/answer {"thread","gate","answer"}`（首个回答生效；有轮次在跑则送 inbox，否则续接同一会话）、`POST /api/gate/cancel`、`POST /api/approval/decide {"thread","approval","decision":"allow"|"deny","reason"}`（首个决定生效）、`POST /api/notify/test`（发测试通知）、`POST /api/thread/queue/remove`；配置向导（§2.8）：`GET /api/setup/scan`、`POST /api/setup/verify`、`POST /api/setup/apply` |
 | `WS /ws` | 实时推送：decision + 事件流（task_started → routed → attempt_started → attempt_finished → **[0.3 新增]** handoff → task_done，以及 agent 的 `agent_step`） |
 | `GET /` | 控制台（§2.6）：工作台（任务列表 / 任务详情 / 需要你处理 + 资源）与诊断页（账户明细、原始决策、过程图、agent 盘点、会话活动、收件箱） |
 
@@ -337,6 +337,31 @@ zcode / dsh / grok 断连都不算配额。
   对话新增 `source_repo` / `worktree_path` / `branch` / `base_ref` 字段；旧 `threads.json` 缺字段按空处理。
 - `GET /api/workspace/git?thread=` 返回绑定信息；`GET /api/workspace/diff?thread=` 返回从基线 commit 到当前工作树的
   unified diff、`git status --porcelain` 和未跟踪文件（超限截断）。控制台详情新增「变更」页签。
+- **仓库规则（oasis.yaml，第五单）**：仓库根目录的 `oasis.yaml` 从创建 worktree 的 base commit 读取
+  （`git show <base>:oasis.yaml`），agent 在 worktree 里改这个文件不会影响本轮规则。支持：
+  ```yaml
+  agent:
+    name: claude_code
+    model: claude-sonnet                             # 也可只写 agent: claude_code
+  workspace:
+    mode: worktree                                   # dir | worktree | auto，覆盖全局
+  setup: ["npm ci"]                                  # worktree 创建后执行一次
+  archive: ["docker compose down"]                   # 删除 worktree 前执行
+  env:
+    NODE_ENV: development                            # 字面量；拒绝 PATH/HOME/LD_* 等
+  env_passthrough: [DATABASE_URL]                    # 从网关环境继承
+  review:
+    ignore: ["dist/**", "*.lock"]
+    instructions: "检查迁移和生成文件"
+  ```
+  仓库规则覆盖全局 `workspace.mode`；`agent` / `model` 只是“优先”，仍受路由可用性约束。
+  `setup` / `archive` 默认不自动跑：`[workspace] run_repo_hooks = true` 才自动；否则 setup 记为 `pending`，
+  可在控制台「配置」页签或 `POST /api/workspace/setup {"thread"}` 手动运行。命令用干净环境（仅 PATH/HOME/LANG 等 +
+  仓库 `env` + `env_passthrough`），超时 300 秒，输出最多 32 KB。
+  `GET /api/workspace/repo?thread=` 返回规则、`repo_commit`、`setup_status` / `setup_output`；`/api/thread` 的
+  `repo_rules` 里 env 值显示为 `***`（`threads.json` 保留真值）。`review.ignore` 同时过滤 diff、porcelain 和未跟踪文件；
+  `review.instructions` 追加到行级评审的下一轮 prompt。setup 失败不会中止这一轮，但会把失败输出附在 prompt 末尾提醒 agent。
+  删除时若 `run_repo_hooks = true` 且 `files` 为真，先跑 archive；否则响应 `archive_skipped = true`。
 - `POST /api/thread/review` 存行级评论（path/line/side/body），并作为下一轮交给上一轮的同一个 agent，仍在同一工作树、
   同一 CLI 会话；当前轮还在跑时返回 409，不打断它。`POST /api/thread/review/resolve` 标记评论已处理。
 - 删除工作树只执行 `git worktree remove`；未合并回基线的分支保留并在响应 `branches_kept` 里说明，不执行 `git branch -D`。
@@ -480,6 +505,7 @@ spec 只约束**语义**：
 [server]          # host / port / data_dir（默认 ~/.oasis/data）/ [0.3] auth_token_env / workspace_dir（默认 ~/.oasis/workspaces）
                   # 路径支持 ~/ 写法；配置文件默认 $OASIS_HOME/oasis.toml（即 ~/.oasis/oasis.toml），首次运行自动生成
 [workspace]       # mode = "dir" | "worktree" | "auto"（默认 dir）/ worktree_root（默认 ~/.oasis/worktrees）
+                  # run_repo_hooks（默认 false）：自动跑 oasis.yaml 的 setup/archive；false 时只能手动跑 setup
 [notify]          # enabled / macos / ntfy_url / ntfy_token_env / webhook_url / min_interval_s（见 2.6.7）
 [approval]        # enabled（默认 false）/ timeout_s（默认 300，见 2.6.6a）
 [[models]]        # KB：name/tier/strengths/weaknesses/context/max_output/latency/价格(nano)

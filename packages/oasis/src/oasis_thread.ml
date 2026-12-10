@@ -134,6 +134,11 @@ type thread = {
   worktree_path: string;  (** worktree used by this thread; "" = none *)
   branch: string;  (** oasis/<thread-id> when a worktree exists *)
   base_ref: string;  (** commit the worktree was created from, not a branch name *)
+  repo_rules: Oasis_repo.t;  (** oasis.yaml read from [repo_commit] *)
+  repo_commit: string;  (** base commit the rules were read from; "" = none *)
+  setup_status: string;  (** "none" | "pending" | "running" | "ok" | "failed" *)
+  setup_output: string;  (** clipped stdout/stderr of the setup hook *)
+  setup_finished_ms: int;
   reviews: review_comment list;  (** line comments, oldest first *)
   approvals: approval list;  (** tool approvals, oldest first, capped *)
   gates: gate list;  (** questions waiting for the user, oldest first *)
@@ -181,6 +186,11 @@ let ensure = fun (t : t) ~id ~title ->
              worktree_path = "";
              branch = "";
              base_ref = "";
+             repo_rules = Oasis_repo.empty;
+             repo_commit = "";
+             setup_status = "none";
+             setup_output = "";
+             setup_finished_ms = 0;
              reviews = [];
              approvals = [];
              gates = [];
@@ -231,6 +241,23 @@ let set_workdir = fun (t : t) ~id ~workdir -> update t ~id ~fn:(fun th -> { th w
 
 let set_git = fun (t : t) ~id ~source_repo ~worktree_path ~branch ~base_ref ->
   update t ~id ~fn:(fun th -> { th with source_repo; worktree_path; branch; base_ref })
+
+let set_repo = fun (t : t) ~id ~rules ~commit ~setup_status ->
+  update t ~id ~fn:(fun th ->
+    { th with repo_rules = rules; repo_commit = commit; setup_status })
+
+let begin_setup = fun (t : t) ~id ->
+  update t ~id ~fn:(fun th ->
+    { th with setup_status = "running"; setup_output = ""; setup_finished_ms = 0 })
+
+let finish_setup = fun (t : t) ~id ~status ~output ->
+  update t ~id ~fn:(fun th ->
+    {
+      th with
+      setup_status = status;
+      setup_output = Oasis_steps.clip output 32768;
+      setup_finished_ms = now_ms ();
+    })
 
 let new_race_id = fun () ->
   let pick bound = match Random.int bound with Ok v -> v | Error _ -> 0 in
@@ -841,7 +868,7 @@ let race_summary_json = fun (r : race) ->
 
 let races_json = fun (th : thread) -> Json.array (List.map th.races ~fn:race_json)
 
-let to_json = fun (th : thread) ->
+let thread_json = fun ~mask_repo_env (th : thread) ->
   Json.obj
     [
       ("id", Json.string th.id);
@@ -858,12 +885,23 @@ let to_json = fun (th : thread) ->
       ("worktree_path", Json.string th.worktree_path);
       ("branch", Json.string th.branch);
       ("base_ref", Json.string th.base_ref);
+      ( "repo_rules",
+        if mask_repo_env then Oasis_repo.to_json th.repo_rules
+        else Oasis_repo.to_storage_json th.repo_rules );
+      ("repo_commit", Json.string th.repo_commit);
+      ("setup_status", Json.string th.setup_status);
+      ("setup_output", Json.string th.setup_output);
+      ("setup_finished_ms", Json.int th.setup_finished_ms);
       ("reviews", reviews_json th);
       ("approvals", approvals_json th);
       ("gates", gates_json th);
       ("queue", queue_json th);
       ("races", races_json th);
     ]
+
+let to_json = fun (th : thread) -> thread_json ~mask_repo_env:true th
+
+let to_storage_json = fun (th : thread) -> thread_json ~mask_repo_env:false th
 
 let summary_json = fun (th : thread) ->
   let last = last_turn th in
@@ -883,6 +921,7 @@ let summary_json = fun (th : thread) ->
       ("gate", match open_gates th with g :: _ -> gate_json g | [] -> Json.null);
       ("approval", match pending_approval th with Some a -> approval_json a | None -> Json.null);
       ("race", match latest_race th with Some r -> race_summary_json r | None -> Json.null);
+      ("setup", Json.string th.setup_status);
       ( "quota",
         match last with
         | Some x when x.quota_until_ms > 0 ->
@@ -943,6 +982,14 @@ let of_json = fun (j : Json.t) ->
         worktree_path = s j "worktree_path";
         branch = s j "branch";
         base_ref = s j "base_ref";
+        repo_rules =
+          (match Json.get_field "repo_rules" j with
+           | Some r -> Oasis_repo.of_json r
+           | None -> Oasis_repo.empty);
+        repo_commit = s j "repo_commit";
+        setup_status = (let v = s j "setup_status" in if String.is_empty v then "none" else v);
+        setup_output = s j "setup_output";
+        setup_finished_ms = i j "setup_finished_ms";
         reviews =
           Json.get_field "reviews" j |> Option.and_then ~fn:Json.get_array |> Option.unwrap_or ~default:[]
           |> List.map ~fn:(fun r ->
@@ -1052,7 +1099,11 @@ let save = fun (t : t) ~path ->
   match Path.from_string path with
   | Error _ -> ()
   | Ok p ->
-      let _ = Fs.write (Json.to_string (Json.array (List.map threads ~fn:to_json))) p in
+      let _ =
+        Fs.write
+          (Json.to_string (Json.array (List.map threads ~fn:to_storage_json)))
+          p
+      in
       ()
 
 let load = fun (t : t) ~path ->

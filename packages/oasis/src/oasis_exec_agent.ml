@@ -298,7 +298,18 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?thread_id ?workspace ?workd
   audit_log state ~path:"/agent-path-enter" ~category ~goal:"-" ~stream_:stream_requested ~request_id ();
   let config = Sync.Atomic.get state.config in
   let model =
-    Json.get_field "model" body |> Option.and_then ~fn:Json.get_string
+    match Json.get_field "model" body |> Option.and_then ~fn:Json.get_string with
+    | Some m when not (String.is_empty m || String.equal m "auto" || String.equal m "oasis") -> Some m
+    | _ -> (
+        match thread with
+        | Some th when not (String.is_empty th.Oasis_thread.repo_rules.Oasis_repo.rp_model) ->
+            let m = th.Oasis_thread.repo_rules.Oasis_repo.rp_model in
+            if
+              List.any config.Oasis_config.agents ~fn:(fun a ->
+                  List.any a.Oasis_agent.models ~fn:(String.equal m))
+            then Some m
+            else None
+        | _ -> None)
   in
   let decision = route_agents ?only:pinned state config category model in
   let decision, continued = if Option.is_some pinned then (decision, false) else prefer_first decision prefer in
@@ -332,10 +343,29 @@ let handle_chat_agent = fun ?pinned ?prefer ?thread ?thread_id ?workspace ?workd
     | Error e -> Error e
     | Ok agent ->
         let agent =
+          match thread with
+          | Some th when not (List.is_empty th.Oasis_thread.repo_rules.Oasis_repo.rp_env) ->
+              {
+                agent with
+                Oasis_agent.extra_env =
+                  th.Oasis_thread.repo_rules.Oasis_repo.rp_env
+                  @ agent.Oasis_agent.extra_env;
+              }
+          | _ -> agent
+        in
+        let agent =
           match thread_id with
           | Some id when not (String.is_empty id) ->
               Oasis_approval.configure_agent config ~thread_id:id agent
           | _ -> agent
+        in
+        let prompt =
+          match thread with
+          | Some th when String.equal th.Oasis_thread.setup_status "failed" ->
+              prompt
+              ^ "\n\n[Oasis] 仓库 setup 命令失败，环境可能不完整。输出：\n"
+              ^ Oasis_steps.clip th.Oasis_thread.setup_output 2000
+          | _ -> prompt
         in
         Ok (agent, prompt)
   in

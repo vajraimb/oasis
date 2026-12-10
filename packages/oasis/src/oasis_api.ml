@@ -353,7 +353,9 @@ let handle_workspace_diff = fun (state : state) (ctx : Trail.ctx) ->
       Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "这个对话没有绑定 git worktree") ])
   | Some th -> (
       match
-        Oasis_git.diff ~worktree_path:th.Oasis_thread.worktree_path
+        Oasis_git.diff
+          ~ignore:th.Oasis_thread.repo_rules.Oasis_repo.rp_review_ignore
+          ~worktree_path:th.Oasis_thread.worktree_path
           ~base_ref:th.Oasis_thread.base_ref
       with
       | Error e -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string e) ])
@@ -371,6 +373,92 @@ let handle_workspace_diff = fun (state : state) (ctx : Trail.ctx) ->
                 ("untracked", Json.array (List.map d.Oasis_git.untracked ~fn:Json.string));
                 ("truncated", Json.bool d.Oasis_git.truncated);
               ]))
+
+(** GET /api/workspace/repo?thread=: the repository rules read from the base
+    commit, the setup state, and whether hooks run automatically. *)
+let handle_workspace_repo = fun (state : state) (ctx : Trail.ctx) ->
+  let config = Sync.Atomic.get state.config in
+  match query_param ctx "thread" |> Option.and_then ~fn:(Oasis_thread.get state.threads) with
+  | None -> Trail.json ~status:Net.Http.Status.NotFound ctx (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th ->
+      Trail.json ctx
+        (Json.obj
+          [
+            ("thread", Json.string th.Oasis_thread.id);
+            ("source_repo", Json.string th.Oasis_thread.source_repo);
+            ("worktree", Json.string th.Oasis_thread.worktree_path);
+            ("branch", Json.string th.Oasis_thread.branch);
+            ("base_ref", Json.string th.Oasis_thread.base_ref);
+            ("repo_commit", Json.string th.Oasis_thread.repo_commit);
+            ("rules", Oasis_repo.to_json th.Oasis_thread.repo_rules);
+            ("setup_status", Json.string th.Oasis_thread.setup_status);
+            ("setup_output", Json.string th.Oasis_thread.setup_output);
+            ("setup_finished_ms", Json.int th.Oasis_thread.setup_finished_ms);
+            ("run_repo_hooks", Json.bool config.Oasis_config.run_repo_hooks);
+          ])
+
+(** POST /api/workspace/setup {"thread": id}: runs the repository's setup
+    commands now. This is the manual path used when [run_repo_hooks] is off
+    (the default). Refuses while an agent turn or another setup is running. *)
+let handle_workspace_setup = fun (state : state) (ctx : Trail.ctx) ->
+  let body = parse_json_body ctx in
+  let thread_id =
+    Json.get_field "thread" body |> Option.and_then ~fn:Json.get_string
+    |> Option.unwrap_or ~default:""
+  in
+  match Oasis_thread.get state.threads thread_id with
+  | None ->
+      Trail.json ~status:Net.Http.Status.NotFound ctx
+        (Json.obj [ ("error", Json.string "没有这个对话") ])
+  | Some th when String.is_empty th.Oasis_thread.worktree_path ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string "这个对话没有绑定 git worktree") ])
+  | Some th when not (Oasis_agent.is_dir th.Oasis_thread.worktree_path) ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string ("worktree 不存在：" ^ th.Oasis_thread.worktree_path)) ])
+  | Some th when List.is_empty th.Oasis_thread.repo_rules.Oasis_repo.rp_setup ->
+      Trail.json ~status:Net.Http.Status.BadRequest ctx
+        (Json.obj [ ("error", Json.string "这个仓库的 oasis.yaml 没有 setup 命令") ])
+  | Some th when Oasis_thread.has_running_turn th ->
+      Trail.json ~status:Net.Http.Status.Conflict ctx
+        (Json.obj [ ("error", Json.string "当前轮还在跑，等它结束再运行 setup") ])
+  | Some th when String.equal th.Oasis_thread.setup_status "running" ->
+      Trail.json ~status:Net.Http.Status.Conflict ctx
+        (Json.obj [ ("error", Json.string "setup 已经在运行") ])
+  | Some th ->
+      Oasis_thread.begin_setup state.threads ~id:thread_id;
+      Oasis_thread.save state.threads ~path:(threads_file state);
+      let result =
+        Oasis_hook.run ~cwd:th.Oasis_thread.worktree_path
+          ~commands:th.Oasis_thread.repo_rules.Oasis_repo.rp_setup
+          ~env:th.Oasis_thread.repo_rules.Oasis_repo.rp_env
+          ~passthrough:th.Oasis_thread.repo_rules.Oasis_repo.rp_env_passthrough
+          ~timeout_s:300
+      in
+      Oasis_thread.finish_setup state.threads ~id:thread_id
+        ~status:(if result.Oasis_hook.hr_ok then "ok" else "failed")
+        ~output:result.Oasis_hook.hr_output;
+      Oasis_thread.save state.threads ~path:(threads_file state);
+      broadcast_event state ~type_:"repo_setup" ~request_id:""
+        ~data:
+          (Json.obj
+            [
+              ("thread", Json.string thread_id);
+              ("status", Json.string (if result.Oasis_hook.hr_ok then "ok" else "failed"));
+              ("ok", Json.bool result.Oasis_hook.hr_ok);
+            ]);
+      Trail.json ctx
+        (Json.obj
+          [
+            ("ok", Json.bool result.Oasis_hook.hr_ok);
+            ("thread", Json.string thread_id);
+            ("status", Json.string (if result.Oasis_hook.hr_ok then "ok" else "failed"));
+            ("output", Json.string result.Oasis_hook.hr_output);
+            ("truncated", Json.bool result.Oasis_hook.hr_truncated);
+            ("timed_out", Json.bool result.Oasis_hook.hr_timed_out);
+            ("exit_code", Json.int result.Oasis_hook.hr_exit_code);
+            ("failed_command", Json.string result.Oasis_hook.hr_failed_command);
+          ])
 
 (** GET /api/thread/race?thread=&race=: the race comparisons recorded on a
     conversation. Without [race] every race is returned, oldest first. *)
@@ -415,7 +503,9 @@ let handle_thread_race_diff = fun (state : state) (ctx : Trail.ctx) ->
                     (Json.obj [ ("error", Json.string "这个席位没有 worktree") ])
               | Some s -> (
                   match
-                    Oasis_git.diff ~worktree_path:s.Oasis_thread.worktree_path
+                    Oasis_git.diff
+                      ~ignore:th.Oasis_thread.repo_rules.Oasis_repo.rp_review_ignore
+                      ~worktree_path:s.Oasis_thread.worktree_path
                       ~base_ref:s.Oasis_thread.base_ref
                   with
                   | Error e -> Trail.json ~status:Net.Http.Status.BadRequest ctx (Json.obj [ ("error", Json.string e) ])
@@ -452,13 +542,17 @@ let review_path_ok = fun path ->
     let segments = String.split ~by:"/" path in
     not (List.any segments ~fn:(fun s -> String.is_empty s || String.equal s ".."))
 
-let review_prompt = fun comments ->
+let review_prompt = fun ?(instructions = "") comments ->
   let lines =
     List.map comments ~fn:(fun (path, line, side, body) ->
       "- " ^ path ^ ":" ^ Int.to_string line ^ " (" ^ side ^ "): " ^ body)
   in
+  let extra =
+    if String.is_empty (String.trim instructions) then ""
+    else "\n\n[仓库评审约定]\n" ^ instructions
+  in
   "[Oasis] 请按下面的行级评审意见修改当前 worktree。不要自动 commit，不要 push，不要开 PR。"
-  ^ "改完后简要说明改了哪些文件和为什么。\n\n" ^ String.concat "\n" lines
+  ^ "改完后简要说明改了哪些文件和为什么。" ^ extra ^ "\n\n" ^ String.concat "\n" lines
 
 let transcript_of = fun (th : Oasis_thread.thread) ->
   Oasis_thread.history th ~max_chars:30000
@@ -554,7 +648,11 @@ let handle_post_review = fun (state : state) (ctx : Trail.ctx) ->
                   match resumed with Some a -> a | None -> agent
                 in
                 let prompt =
-                  let base = review_prompt comments in
+                  let base =
+                    review_prompt
+                      ~instructions:th.Oasis_thread.repo_rules.Oasis_repo.rp_review_instructions
+                      comments
+                  in
                   match resumed with
                   | Some _ -> base
                   | None -> base ^ "\n\n[之前的对话]\n" ^ transcript_of th
@@ -1060,6 +1158,31 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
     let race_removed = ref [] in
     let race_branches_kept = ref [] in
     let race_errors = ref [] in
+    let archive_ran = ref false in
+    let archive_ok = ref true in
+    let archive_output = ref "" in
+    let archive_skipped = ref false in
+    let archive_failed_command = ref "" in
+    if files then (
+      match thread with
+      | Some th
+        when not (String.is_empty th.Oasis_thread.worktree_path)
+             && Oasis_agent.is_dir th.Oasis_thread.worktree_path
+             && not (List.is_empty th.Oasis_thread.repo_rules.Oasis_repo.rp_archive) ->
+          if config.Oasis_config.run_repo_hooks then (
+            let r =
+              Oasis_hook.run ~cwd:th.Oasis_thread.worktree_path
+                ~commands:th.Oasis_thread.repo_rules.Oasis_repo.rp_archive
+                ~env:th.Oasis_thread.repo_rules.Oasis_repo.rp_env
+                ~passthrough:th.Oasis_thread.repo_rules.Oasis_repo.rp_env_passthrough
+                ~timeout_s:300
+            in
+            archive_ran := true;
+            archive_ok := r.Oasis_hook.hr_ok;
+            archive_output := r.Oasis_hook.hr_output;
+            archive_failed_command := r.Oasis_hook.hr_failed_command)
+          else archive_skipped := true
+      | _ -> ());
     if files then (
       match thread with
       | Some th when not (String.is_empty th.Oasis_thread.worktree_path) -> (
@@ -1120,6 +1243,11 @@ let handle_delete = fun (state : state) (ctx : Trail.ctx) ->
           ("workspaces_removed", Json.array (List.map removed ~fn:Json.string));
           ("workspaces_kept", Json.array (List.map (if files then [] else workspaces) ~fn:Json.string));
           ("worktree_removed", Json.bool !worktree_removed);
+          ("archive_ran", Json.bool !archive_ran);
+          ("archive_ok", Json.bool !archive_ok);
+          ("archive_output", Json.string !archive_output);
+          ("archive_skipped", Json.bool !archive_skipped);
+          ("archive_failed_command", Json.string !archive_failed_command);
           ("race_worktrees_removed", Json.array (List.map (List.rev !race_removed) ~fn:Json.string));
           (
             "worktrees_kept",

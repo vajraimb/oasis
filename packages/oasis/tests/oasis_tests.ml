@@ -25,6 +25,7 @@ module Activity = Oasis.Activity
 module Gateway = Oasis.Gateway
 module Setup = Oasis.Setup
 module Git = Oasis.Git
+module Repo = Oasis.Repo
 
 let dir_seq = ref 0
 
@@ -656,6 +657,7 @@ let mk_config = fun ~accounts ~kb ~routes ~max_fallback ->
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
+    run_repo_hooks = false;
     accounts;
     agents = [];
     kb;
@@ -1799,6 +1801,7 @@ let mk_agent = fun ?(tier = 4) ?(command = "/bin/sh") ?(args = [ "{prompt}" ]) ?
     concurrency_limit = concurrency;
     allowed_workdirs = [];
     env_passthrough = [];
+    extra_env = [];
     resume_args = [];
     adapter;
   }
@@ -2397,6 +2400,7 @@ let mk_config_agents = fun ~accounts ~kb ~routes ~max_fallback ~agents ->
     workspace_dir = "";
     workspace_mode = Config.Dir;
     worktree_root = unique_dir "worktrees";
+    run_repo_hooks = false;
     accounts;
     agents;
     kb;
@@ -4562,6 +4566,299 @@ let wait_thread_done = fun ~port ~thread ~want_turns ->
   in
   loop 100
 
+(* ---------- per-repository oasis.yaml ---------- *)
+
+let test_repo_yaml_parse = fun _ctx ->
+  let source =
+    {|
+agent:
+  name: claude_code
+  model: claude-sonnet
+workspace:
+  mode: worktree
+setup:
+  - "echo setup"
+  - npm ci
+archive: ["docker compose down"]
+env:
+  NODE_ENV: development
+  URL: "https://example.com/a#b"
+env_passthrough: [DATABASE_URL]
+review:
+  ignore: ["dist/**", "*.lock"]
+  instructions: |
+    Check migrations and generated files.
+|}
+  in
+  match Repo.parse source with
+  | Error e -> Error ("repo parse failed: " ^ e)
+  | Ok r ->
+      Test.assert_equal ~expected:"claude_code" ~actual:r.Repo.rp_agent;
+      Test.assert_equal ~expected:"claude-sonnet" ~actual:r.Repo.rp_model;
+      Test.assert_equal ~expected:"worktree" ~actual:r.Repo.rp_workspace_mode;
+      Test.assert_equal ~expected:[ "echo setup"; "npm ci" ] ~actual:r.Repo.rp_setup;
+      Test.assert_equal ~expected:[ "docker compose down" ] ~actual:r.Repo.rp_archive;
+      Test.assert_equal ~expected:2 ~actual:(List.length r.Repo.rp_env);
+      Test.assert_equal ~expected:[ "DATABASE_URL" ] ~actual:r.Repo.rp_env_passthrough;
+      Test.assert_equal ~expected:[ "dist/**"; "*.lock" ] ~actual:r.Repo.rp_review_ignore;
+      Test.assert_equal ~expected:"Check migrations and generated files."
+        ~actual:r.Repo.rp_review_instructions;
+      Test.assert_equal ~expected:true
+        ~actual:(Repo.glob_match "dist/**" "dist/a/b.js");
+      Test.assert_equal ~expected:true
+        ~actual:(Repo.glob_match "*.lock" "a/b/yarn.lock");
+      Test.assert_equal ~expected:false
+        ~actual:(Repo.glob_match "dist/*" "dist/a/b.js");
+      Ok ()
+
+let test_repo_yaml_rejects_bad_values = fun _ctx ->
+  match Repo.parse "workspace:\n  mode: somewhere\n" with
+  | Ok _ -> Error "bad workspace mode was accepted"
+  | Error e ->
+      Test.assert_equal ~expected:true
+        ~actual:(String.contains e "workspace.mode");
+      (match Repo.parse "env:\n  PATH: /tmp\n" with
+       | Ok _ -> Error "reserved env key was accepted"
+       | Error e ->
+           Test.assert_equal ~expected:true
+             ~actual:(String.contains e "reserved");
+           Ok ())
+
+let test_repo_rules_persistence = fun _ctx ->
+  match Repo.parse "env:\n  TOKEN: secret-value\n" with
+  | Error e -> Error ("repo parse failed: " ^ e)
+  | Ok r ->
+      let stored = Repo.to_storage_json r in
+      let restored = Repo.of_json stored in
+      Test.assert_equal ~expected:[ ("TOKEN", "secret-value") ]
+        ~actual:restored.Repo.rp_env;
+      let public = Json.to_string (Repo.to_json r) in
+      Test.assert_equal ~expected:true
+        ~actual:(String.contains public "\"TOKEN\":\"***\"");
+      Test.assert_equal ~expected:false
+        ~actual:(String.contains public "secret-value");
+      Ok ()
+
+let ensure_dir = fun dir ->
+  match Path.from_string dir with
+  | Error _ -> Error ("bad dir: " ^ dir)
+  | Ok p -> (
+      match Fs.create_dir_all p with
+      | Error e -> Error ("create dir: " ^ IO.error_message e)
+      | Ok () -> Ok ())
+
+let commit_path = fun dir path msg ->
+  match git_ok dir [ "add"; path ] with
+  | Error e -> Error e
+  | Ok () -> git_ok dir [ "commit"; "-m"; msg ]
+
+let repo_rules_yaml =
+  {|
+agent:
+  name: agent_repo
+workspace:
+  mode: worktree
+setup:
+  - "echo setup-ok > .oasis-setup"
+archive:
+  - "echo archive-ok"
+env:
+  OASIS_REPO_FLAG: from-repo
+review:
+  ignore: ["dist/**"]
+|}
+
+let test_gateway_repo_rules_and_setup = fun _ctx ->
+  let repo = unique_dir "git-repo-rules" in
+  let root = unique_dir "git-worktrees-rules" in
+  ignore (Result.unwrap (mk_git_repo repo));
+  ignore (Result.unwrap (ensure_dir (repo ^ "/dist")));
+  ignore (Result.unwrap (write_text_file (repo ^ "/oasis.yaml") repo_rules_yaml));
+  ignore (Result.unwrap (write_text_file (repo ^ "/dist/tracked.txt") "old\n"));
+  ignore (Result.unwrap (commit_path repo "oasis.yaml" "repo rules"));
+  ignore (Result.unwrap (commit_path repo "dist/tracked.txt" "dist file"));
+  let agent =
+    mk_agent ~command:(fix "agent_repo.sh") ~args:[ "{prompt}" ] "agent_repo"
+  in
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ]
+         ~agents:[ agent ] ~kb:[ mk_kb_model "m-x" ] ~routes:[]
+         ~max_fallback:1)
+      with
+      Config.workspace_mode = Config.Dir;
+      worktree_root = root;
+      run_repo_hooks = true;
+    }
+  in
+  let gw = Result.unwrap (Gateway.start ~config_path:None ~config ~port:0 ()) in
+  let status, first =
+    Result.unwrap
+      (gw_post ~port:gw.port ~path:"/v1/chat/completions"
+         ~headers:
+           [
+             ("Content-Type", "application/json");
+             ("X-Oasis-Agent", "agent_repo");
+             ("X-Oasis-Source-Repo", repo);
+           ]
+         ~body:(chat_body "first"))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:true
+    ~actual:(String.contains first "repo_env=from-repo");
+  Test.assert_equal ~expected:true ~actual:(String.contains first "setup=setup-ok");
+  let th = Result.unwrap (latest_thread ~port:gw.port) in
+  let status, body =
+    Result.unwrap (gw_get ~port:gw.port ~path:("/api/thread?id=" ^ th))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  let tj = Json.from_string body |> Result.to_option |> Option.unwrap_or ~default:(Json.obj []) in
+  let worktree = json_str tj "worktree_path" in
+  Test.assert_equal ~expected:"ok" ~actual:(json_str tj "setup_status");
+  Test.assert_equal ~expected:true
+    ~actual:(not (String.is_empty (json_str tj "repo_commit")));
+  let rules =
+    Json.get_field "repo_rules" tj |> Option.unwrap_or ~default:(Json.obj [])
+  in
+  Test.assert_equal ~expected:"agent_repo" ~actual:(json_str rules "agent");
+  Test.assert_equal ~expected:"worktree" ~actual:(json_str rules "workspace_mode");
+  Test.assert_equal ~expected:true
+    ~actual:(String.contains (json_str tj "setup_output") "setup-ok");
+  let status, repo_body =
+    Result.unwrap
+      (gw_get ~port:gw.port ~path:("/api/workspace/repo?thread=" ^ th))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:false
+    ~actual:(String.contains repo_body "from-repo");
+  ignore
+    (Result.unwrap
+       (write_text_file (worktree ^ "/dist/tracked.txt") "new\n"));
+  ignore
+    (Result.unwrap
+       (write_text_file (worktree ^ "/dist/untracked.txt") "x\n"));
+  let status, diff_body =
+    Result.unwrap
+      (gw_get ~port:gw.port ~path:("/api/workspace/diff?thread=" ^ th))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:false
+    ~actual:(String.contains diff_body "dist/tracked.txt");
+  Test.assert_equal ~expected:false
+    ~actual:(String.contains diff_body "dist/untracked.txt");
+  let req =
+    Json.obj
+      [ ("id", Json.string th); ("files", Json.bool true) ]
+  in
+  let status, del_body =
+    Result.unwrap
+      (gw_post ~port:gw.port ~path:"/api/thread/delete"
+         ~headers:[ ("Content-Type", "application/json") ]
+         ~body:(Json.to_string req))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:true
+    ~actual:(String.contains del_body "archive-ok");
+  Test.assert_equal ~expected:false
+    ~actual:(String.contains del_body "\"archive_skipped\":true");
+  Ok ()
+
+let test_gateway_repo_setup_manual = fun _ctx ->
+  let repo = unique_dir "git-repo-manual" in
+  let root = unique_dir "git-worktrees-manual" in
+  ignore (Result.unwrap (mk_git_repo repo));
+  ignore (Result.unwrap (write_text_file (repo ^ "/oasis.yaml") repo_rules_yaml));
+  ignore (Result.unwrap (commit_path repo "oasis.yaml" "repo rules"));
+  let agent =
+    mk_agent ~command:(fix "agent_repo.sh") ~args:[ "{prompt}" ] "agent_repo"
+  in
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ]
+         ~agents:[ agent ] ~kb:[ mk_kb_model "m-x" ] ~routes:[]
+         ~max_fallback:1)
+      with
+      Config.workspace_mode = Config.Dir;
+      worktree_root = root;
+      run_repo_hooks = false;
+    }
+  in
+  let gw = Result.unwrap (Gateway.start ~config_path:None ~config ~port:0 ()) in
+  let status, first =
+    Result.unwrap
+      (gw_post ~port:gw.port ~path:"/v1/chat/completions"
+         ~headers:
+           [
+             ("Content-Type", "application/json");
+             ("X-Oasis-Agent", "agent_repo");
+             ("X-Oasis-Source-Repo", repo);
+           ]
+         ~body:(chat_body "first"))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:true ~actual:(String.contains first "setup=missing");
+  let th = Result.unwrap (latest_thread ~port:gw.port) in
+  let _, body =
+    Result.unwrap (gw_get ~port:gw.port ~path:("/api/thread?id=" ^ th))
+  in
+  let tj = Json.from_string body |> Result.to_option |> Option.unwrap_or ~default:(Json.obj []) in
+  Test.assert_equal ~expected:"pending" ~actual:(json_str tj "setup_status");
+  let req = Json.obj [ ("thread", Json.string th) ] in
+  let status, setup_body =
+    Result.unwrap
+      (gw_post ~port:gw.port ~path:"/api/workspace/setup"
+         ~headers:[ ("Content-Type", "application/json") ]
+         ~body:(Json.to_string req))
+  in
+  Test.assert_equal ~expected:200 ~actual:status;
+  Test.assert_equal ~expected:true ~actual:(String.contains setup_body "setup-ok");
+  let _, body2 =
+    Result.unwrap (gw_get ~port:gw.port ~path:("/api/thread?id=" ^ th))
+  in
+  let tj2 = Json.from_string body2 |> Result.to_option |> Option.unwrap_or ~default:(Json.obj []) in
+  Test.assert_equal ~expected:"ok" ~actual:(json_str tj2 "setup_status");
+  Ok ()
+
+let test_gateway_repo_bad_yaml = fun _ctx ->
+  let repo = unique_dir "git-repo-bad-yaml" in
+  let root = unique_dir "git-worktrees-bad-yaml" in
+  ignore (Result.unwrap (mk_git_repo repo));
+  ignore
+    (Result.unwrap
+       (write_text_file (repo ^ "/oasis.yaml")
+          "workspace:\n  mode: nowhere\n"));
+  ignore (Result.unwrap (commit_path repo "oasis.yaml" "bad rules"));
+  let config =
+    {
+      (mk_config_agents ~accounts:[ mk_account "acc_api" ]
+         ~agents:
+           [
+             mk_agent ~command:(fix "agent_repo.sh")
+               ~args:[ "{prompt}" ] "agent_repo";
+           ]
+         ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1)
+      with
+      Config.workspace_mode = Config.Auto;
+      worktree_root = root;
+    }
+  in
+  let gw = Result.unwrap (Gateway.start ~config_path:None ~config ~port:0 ()) in
+  let status, body =
+    Result.unwrap
+      (gw_post ~port:gw.port ~path:"/v1/chat/completions"
+         ~headers:
+           [
+             ("Content-Type", "application/json");
+             ("X-Oasis-Agent", "agent_repo");
+             ("X-Oasis-Source-Repo", repo);
+           ]
+         ~body:(chat_body "first"))
+  in
+  Test.assert_equal ~expected:400 ~actual:status;
+  Test.assert_equal ~expected:true
+    ~actual:(String.contains body "workspace.mode");
+  Ok ()
+
 let test_gateway_worktree_diff_and_review = fun _ctx ->
   let repo = unique_dir "git-repo-review" in
   let root = unique_dir "git-worktrees-review" in
@@ -4580,6 +4877,7 @@ let test_gateway_worktree_diff_and_review = fun _ctx ->
              ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
           Config.workspace_mode = Config.Auto;
           worktree_root = root;
+    run_repo_hooks = false;
         }
       in
       match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -4710,6 +5008,7 @@ let test_gateway_worktree_requires_repo = fun _ctx ->
          ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
       Config.workspace_mode = Config.Worktree;
       worktree_root = unique_dir "git-worktrees-required";
+    run_repo_hooks = false;
     }
   in
   match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -4749,6 +5048,7 @@ let test_gateway_race_worktrees_and_diffs = fun _ctx ->
              ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
           Config.workspace_mode = Config.Auto;
           worktree_root = root;
+    run_repo_hooks = false;
         }
       in
       match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -4863,6 +5163,7 @@ let test_gateway_race_delete_keeps_branches = fun _ctx ->
              ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
           Config.workspace_mode = Config.Auto;
           worktree_root = root;
+    run_repo_hooks = false;
         }
       in
       match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -4951,6 +5252,7 @@ let test_gateway_race_requires_repo = fun _ctx ->
          ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
       Config.workspace_mode = Config.Auto;
       worktree_root = unique_dir "git-race-no-repo";
+    run_repo_hooks = false;
     }
   in
   match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -4986,6 +5288,7 @@ let test_gateway_race_rejects_account_seat = fun _ctx ->
              ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
           Config.workspace_mode = Config.Auto;
           worktree_root = unique_dir "git-race-account-worktrees";
+    run_repo_hooks = false;
         }
       in
       match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -5022,6 +5325,7 @@ let test_gateway_review_rejects_running_turn = fun _ctx ->
              ~kb:[ mk_kb_model "m-x" ] ~routes:[] ~max_fallback:1) with
           Config.workspace_mode = Config.Auto;
           worktree_root = root;
+    run_repo_hooks = false;
         }
       in
       match Gateway.start ~config_path:None ~config ~port:0 () with
@@ -5596,7 +5900,7 @@ let test_git_worktree_isolation_and_diff = fun _ctx ->
                       | Error e -> Error e
                       | Ok () -> (
                           match
-                            Git.diff ~worktree_path:w1.Git.worktree_path
+                            Git.diff ~ignore:[] ~worktree_path:w1.Git.worktree_path
                               ~base_ref:w1.Git.base_ref
                           with
                           | Error e -> Error e
@@ -5610,7 +5914,7 @@ let test_git_worktree_isolation_and_diff = fun _ctx ->
                               Test.assert_equal ~expected:true
                                 ~actual:(String.contains d1.Git.status "?? notes.txt");
                               match
-                                Git.diff ~worktree_path:w2.Git.worktree_path
+                                Git.diff ~ignore:[] ~worktree_path:w2.Git.worktree_path
                                   ~base_ref:w2.Git.base_ref
                               with
                               | Error e -> Error e
@@ -6173,7 +6477,7 @@ let test_thread_history_oldest_first = fun _ctx ->
     }
   in
   let th : Oasis.Thread.thread =
-    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; reviews = []; approvals = []; gates = []; queue = []; races = [] }
+    { id = "t"; title = ""; created_ms = 0; updated_ms = 0; turns = [ turn "one"; turn "two" ]; sessions = []; members = []; workspace = ""; workdir = ""; source_repo = ""; worktree_path = ""; branch = ""; base_ref = ""; repo_rules = Oasis.Repo.empty; repo_commit = ""; setup_status = "none"; setup_output = ""; setup_finished_ms = 0; reviews = []; approvals = []; gates = []; queue = []; races = [] }
   in
   let contents =
     Oasis.Thread.history_messages th
@@ -7233,7 +7537,7 @@ let tests =
     case ~size:Test.Large "gateway: committee can include an agent" test_gateway_committee_includes_agent;
     case ~size:Test.Large "gateway: committee uses the requested workdir" test_committee_uses_requested_workdir;
     case ~size:Test.Large "gateway: committee drops a seat that misses its deadline" test_gateway_committee_seat_timeout;
-    case "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
+    case ~size:Test.Large "gateway: thread follow-up carries the conversation" test_gateway_thread_carries_history;
     case ~size:Test.Large "agent: tree dies with the gateway" test_agent_dies_with_gateway;
     case "thread: running turns become interrupted on restart" test_thread_marks_interrupted_turns;
     case "thread: gate first answer wins" test_thread_gate_first_answer_wins;
@@ -7246,6 +7550,12 @@ let tests =
     case ~size:Test.Large "gateway: gate answer reaches a running turn" test_gateway_gate_answer_during_running_turn;
     case ~size:Test.Large "gateway: delete a conversation" test_gateway_delete_thread;
     case ~size:Test.Large "gateway: agents run in the conversation's own workspace" test_gateway_agent_runs_in_task_workspace;
+    case "repo: oasis.yaml parse and globs" test_repo_yaml_parse;
+    case "repo: oasis.yaml rejects bad values" test_repo_yaml_rejects_bad_values;
+    case "repo: rules persist fully and expose masked env" test_repo_rules_persistence;
+    case ~size:Test.Large "gateway: repo rules and automatic setup" test_gateway_repo_rules_and_setup;
+    case ~size:Test.Large "gateway: repo setup can be run manually" test_gateway_repo_setup_manual;
+    case ~size:Test.Large "gateway: bad oasis.yaml is rejected" test_gateway_repo_bad_yaml;
     case ~size:Test.Large "gateway: worktree diff and line review resume the same agent" test_gateway_worktree_diff_and_review;
     case ~size:Test.Large "gateway: worktree mode requires a source repository" test_gateway_worktree_requires_repo;
     case ~size:Test.Large "gateway: review is rejected while a turn is running" test_gateway_review_rejects_running_turn;
